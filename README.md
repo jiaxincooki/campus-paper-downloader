@@ -30,6 +30,28 @@ campus-paper-downloader/
 | **Claude Code** | `~/.claude/skills/campus-paper-downloader/` |
 | **Codex** | `~/.agents/skills/campus-paper-downloader/` |
 
+### 前置条件：让 AI 能连上你的 Chrome / Edge 浏览器
+AI 自动操作浏览器依赖 **Chrome DevTools MCP**（无论你用的是 Antigravity、Claude Code、Cursor、Codex 还是其他支持 MCP 的客户端，配置方式通用）：
+
+1. **浏览器开启远程调试**（Chrome / Edge 均可，二选一）：
+   - **新版 Chrome（136+ 最简单）**：地址栏打开 `chrome://inspect/#remote-debugging` 开启远程调试开关；
+   - **通用启动方式（Chrome / Edge）**：关闭浏览器后，给桌面快捷方式目标末尾加上参数 `--remote-debugging-port=9222` 再启动（或命令行运行 `chrome.exe --remote-debugging-port=9222`）。
+2. **给你的 AI 客户端配置 `chrome-devtools-mcp`**（需要本机装有 Node.js）：
+   - 在 AI 客户端的 MCP 配置文件中加入：
+     ```json
+     {
+       "mcpServers": {
+         "chrome-devtools": {
+           "command": "npx",
+           "args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl=http://127.0.0.1:9222"]
+         }
+       }
+     }
+     ```
+   - *(Antigravity 用户可直接在插件市场一键启用 Chrome DevTools 插件，无需手写 JSON。)*
+3. **验证连通**：问 AI 一句“列出我当前浏览器打开的标签页”，能看到页面标题即代表连成功！
+   > 如果你暂时不想折腾 MCP，或者用的 AI 客户端不支持 MCP，直接跳过本节走下方 **方式二（纯手工 F12 控制台）**，同样 5 分钟跑通！
+
 ### 使用方法
 1. 电脑连接学校校园网（若开着代理/梯子，请先按 `references/proxy_routing_guide.md` 给出版社域名加 **DIRECT 直连**，不要关掉整个梯子）。
 2. 把你的论文任务单（支持 `.docx`、`.csv`、`.xlsx` 或一行一个 DOI 的 `.txt`）放进一个空文件夹并作为工作区打开。

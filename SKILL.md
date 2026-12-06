@@ -47,11 +47,38 @@ with a clean campus-network pipeline:
    count, title keyword match, ASCII-folded author surname match, best-score
    matching inside multi-PDF ZIPs) before atomic rename into the target folder.
 
-## Dependencies
+## Prerequisites & Dependencies
 
-Reference and use these existing installed skills rather than reimplementing:
+### Mandatory Prerequisite (for Automated Browser Mode)
+To let the AI agent operate the user's real browser session without stealing
+focus, the host AI client (Antigravity, Claude Code, Cursor, Codex, Cline, etc.)
+**must have `chrome-devtools-mcp` connected to Chrome / Edge**:
+- **MCP Server config** (universal across MCP-compatible clients):
+  ```json
+  {
+    "mcpServers": {
+      "chrome-devtools": {
+        "command": "npx",
+        "args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl=http://127.0.0.1:9222"]
+      }
+    }
+  }
+  ```
+- **Attach to an existing Chrome / Edge window**: Launch Chrome (or Edge) with
+  `--remote-debugging-port=9222` (or enable Chrome's built-in
+  `chrome://inspect/#remote-debugging` toggle in Chrome 136+), so `list_pages`
+  sees the user's real desktop tabs.
+- **No-MCP fallback**: If the user's AI client does NOT have
+  `chrome-devtools-mcp` configured, do NOT fail — instruct the user to follow
+  the zero-MCP **Manual Console Mode** in `README.md` (run `campus_dl.py serve`
+  locally and paste the snippet from `references/publisher_playbooks.md` into
+  Chrome/Edge `F12 -> Console`).
 
-- **`chrome-devtools`**: Attach to the user's real desktop Chrome, open
+### Referenced Skills
+Reference and use these existing installed skills when available rather than
+reimplementing:
+
+- **`chrome-devtools`**: Attach to the user's real desktop Chrome/Edge, open
   background tabs (`background: true`), inspect network requests, and execute
   same-origin `fetch()` calls without stealing focus.
 - **`docx`**: Inspect or customize Word documents when complex formatting edits
