@@ -1,0 +1,960 @@
+#!/usr/bin/env python3
+"""Campus Paper Downloader CLI (decoupled, portable, zero hardcoded paths).
+
+Subcommands:
+  parse          Parse .docx / .csv / .xlsx / .txt task lists into papers.json.
+  resolve-pii    Resolve Elsevier DOIs (10.1016/*) to PIIs via Crossref polite API.
+  serve          Run localhost-only (127.0.0.1) strict PDF/ZIP receiver & queue server.
+  audit          Audit all downloaded PDFs across pages 1-3 (title + author + pages).
+  report         Reconcile disk state against papers.json into CSV/JSON reports.
+  annotate-docx  Create a non-destructive .docx copy marking undownloaded items.
+
+Run via uv (recommended):
+  uv run --with pypdf --with certifi python scripts/campus_dl.py --help
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import ssl
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+STOPWORDS = {
+    "a", "an", "the", "of", "for", "in", "on", "with", "and", "to", "by", "from",
+    "at", "as", "is", "are", "under", "using", "based", "via", "into", "over",
+}
+
+ILLEGAL_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Text Normalization & Safe Filenames
+# ---------------------------------------------------------------------------
+
+def fold_ascii(text: str) -> str:
+    """Fold Latin diacritics & special letters to lowercase ASCII."""
+    s = (
+        (text or "")
+        .replace("ł", "l").replace("Ł", "L")
+        .replace("ø", "o").replace("Ø", "O")
+        .replace("ß", "ss")
+        .replace("đ", "d").replace("Đ", "D")
+    )
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch)
+    ).lower()
+
+
+def sanitize_filename(name: str, fallback: str = "paper") -> str:
+    clean = ILLEGAL_FILENAME_RE.sub(" ", (name or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip(" .")
+    if not clean:
+        clean = fallback
+    if not clean.lower().endswith(".pdf"):
+        clean += ".pdf"
+    return clean[:180] if len(clean) <= 180 else clean[:176].rstrip(" .") + ".pdf"
+
+
+def extract_doi(text: str) -> str:
+    m = re.search(r"10\.\d{4,9}/[^\s\"'<>]+", text or "")
+    return m.group(0).rstrip(".,;)") if m else ""
+
+
+def publisher_from_doi(doi: str) -> str:
+    d = (doi or "").lower()
+    if d.startswith("10.1016/"):
+        return "elsevier"
+    if d.startswith("10.1080/"):
+        return "tf"
+    if d.startswith("10.1287/"):
+        return "informs"
+    if d.startswith("10.1007/"):
+        return "springer"
+    if d.startswith("10.1109/"):
+        return "ieee"
+    if d.startswith("10.1002/"):
+        return "wiley"
+    return "other"
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi  # type: ignore
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def write_json(data: Any, output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Module 1: Decoupled Input Parsers (.docx / .csv / .xlsx / .txt)
+# ---------------------------------------------------------------------------
+
+def parse_docx(path: Path) -> list[dict[str, Any]]:
+    with zipfile.ZipFile(path) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    body = root.find("w:body", ns)
+    if body is None:
+        return []
+
+    lines: list[str] = []
+    for p in body.findall("w:p", ns):
+        txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+        if txt:
+            lines.append(txt)
+
+    papers: list[dict[str, Any]] = []
+    current_section = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if "—— 保存到文件夹：" in line or "保存到文件夹：" in line and not re.match(r"^\d+\.\s+", line):
+            current_section = line
+            i += 1
+            continue
+        m = re.match(r"^(\d+)\.\s+(.+)$", line)
+        if m and i + 1 < len(lines) and (
+            lines[i + 1].startswith("作者：")
+            or lines[i + 1].startswith("Authors:")
+            or lines[i + 1].startswith("期刊：")
+            or lines[i + 1].startswith("链接：")
+        ):
+            entry: dict[str, Any] = {
+                "index": int(m.group(1)),
+                "title": m.group(2).strip(),
+                "section": current_section,
+                "authors": "",
+                "journal_info": "",
+                "url": "",
+                "doi": "",
+                "filename": "",
+                "folder": "",
+            }
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if "—— 保存到文件夹：" in nxt:
+                    break
+                if re.match(r"^(\d+)\.\s+", nxt) and j + 1 < len(lines) and (
+                    lines[j + 1].startswith("作者：") or lines[j + 1].startswith("Authors:")
+                ):
+                    break
+                if nxt.startswith("作者："):
+                    entry["authors"] = nxt[3:].strip()
+                elif nxt.startswith("Authors:"):
+                    entry["authors"] = nxt[8:].strip()
+                elif nxt.startswith("期刊："):
+                    entry["journal_info"] = nxt[3:].strip()
+                elif nxt.startswith("链接："):
+                    entry["url"] = nxt[3:].strip()
+                elif nxt.startswith("保存文件名："):
+                    entry["filename"] = nxt[6:].strip()
+                elif nxt.startswith("保存到文件夹："):
+                    entry["folder"] = nxt[7:].strip()
+                elif not entry["doi"] and extract_doi(nxt):
+                    entry["url"] = nxt
+                j += 1
+            entry["doi"] = extract_doi(entry["url"] or entry["journal_info"])
+            entry["filename"] = sanitize_filename(entry["filename"] or entry["title"], f"paper_{entry['index']}")
+            entry["folder"] = entry["folder"] or "downloaded_papers"
+            entry["publisher"] = publisher_from_doi(entry["doi"])
+            papers.append(entry)
+            i = j
+        else:
+            i += 1
+
+    # Fallback: free-form .docx containing DOIs (one per paragraph)
+    if not papers:
+        idx = 0
+        for line in lines:
+            doi = extract_doi(line)
+            if doi:
+                idx += 1
+                papers.append({
+                    "index": idx,
+                    "title": "",
+                    "authors": "",
+                    "journal_info": "",
+                    "url": f"https://doi.org/{doi}",
+                    "doi": doi,
+                    "filename": sanitize_filename(doi.replace("/", "_"), f"paper_{idx}"),
+                    "folder": "downloaded_papers",
+                    "publisher": publisher_from_doi(doi),
+                })
+    return papers
+
+
+def parse_csv(path: Path) -> list[dict[str, Any]]:
+    papers: list[dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for idx, row in enumerate(reader, 1):
+            norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            doi = extract_doi(norm.get("doi") or norm.get("url") or norm.get("link") or "")
+            title = norm.get("title") or norm.get("标题") or ""
+            authors = norm.get("authors") or norm.get("author") or norm.get("作者") or ""
+            folder = norm.get("folder") or norm.get("journal") or norm.get("保存到文件夹") or "downloaded_papers"
+            fname = norm.get("filename") or norm.get("保存文件名") or title or doi.replace("/", "_")
+            papers.append({
+                "index": int(norm["index"]) if norm.get("index", "").isdigit() else idx,
+                "title": title,
+                "authors": authors,
+                "journal_info": norm.get("journal_info") or norm.get("期刊") or "",
+                "url": norm.get("url") or (f"https://doi.org/{doi}" if doi else ""),
+                "doi": doi,
+                "filename": sanitize_filename(fname, f"paper_{idx}"),
+                "folder": folder,
+                "publisher": publisher_from_doi(doi),
+            })
+    return papers
+
+
+def parse_txt(path: Path) -> list[dict[str, Any]]:
+    papers: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        doi = extract_doi(line)
+        if not doi:
+            continue
+        idx = len(papers) + 1
+        papers.append({
+            "index": idx,
+            "title": "",
+            "authors": "",
+            "journal_info": "",
+            "url": f"https://doi.org/{doi}",
+            "doi": doi,
+            "filename": sanitize_filename(doi.replace("/", "_"), f"paper_{idx}"),
+            "folder": "downloaded_papers",
+            "publisher": publisher_from_doi(doi),
+        })
+    return papers
+
+
+def parse_xlsx(path: Path) -> list[dict[str, Any]]:
+    try:
+        import openpyxl  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "Reading .xlsx requires openpyxl. Run with: uv run --with openpyxl ..."
+        ) from e
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return []
+    headers = [str(h or "").strip().lower() for h in rows[0]]
+    papers: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows[1:], 1):
+        row = {headers[k]: str(r[k] or "").strip() for k in range(min(len(headers), len(r)))}
+        doi = extract_doi(row.get("doi") or row.get("url") or row.get("link") or "")
+        title = row.get("title") or row.get("标题") or ""
+        if not doi and not title:
+            continue
+        authors = row.get("authors") or row.get("author") or row.get("作者") or ""
+        folder = row.get("folder") or row.get("journal") or row.get("保存到文件夹") or "downloaded_papers"
+        fname = row.get("filename") or row.get("保存文件名") or title or doi.replace("/", "_")
+        papers.append({
+            "index": int(row["index"]) if row.get("index", "").isdigit() else idx,
+            "title": title,
+            "authors": authors,
+            "journal_info": row.get("journal_info") or row.get("期刊") or "",
+            "url": row.get("url") or (f"https://doi.org/{doi}" if doi else ""),
+            "doi": doi,
+            "filename": sanitize_filename(fname, f"paper_{idx}"),
+            "folder": folder,
+            "publisher": publisher_from_doi(doi),
+        })
+    return papers
+
+
+def cmd_parse(args: argparse.Namespace) -> None:
+    inp = Path(args.input)
+    workspace = Path(args.workspace)
+    out = Path(args.output)
+    ext = inp.suffix.lower()
+
+    if ext == ".docx":
+        papers = parse_docx(inp)
+    elif ext == ".csv":
+        papers = parse_csv(inp)
+    elif ext in (".xlsx", ".xlsm"):
+        papers = parse_xlsx(inp)
+    elif ext == ".txt":
+        papers = parse_txt(inp)
+    else:
+        raise RuntimeError(f"Unsupported input format: {ext} (supported: .docx, .csv, .xlsx, .txt)")
+
+    if not papers:
+        raise RuntimeError(f"No paper entries parsed from {inp}")
+
+    # Create target folders cleanly inside workspace
+    folders = sorted({p["folder"] for p in papers})
+    for fdr in folders:
+        (workspace / fdr).mkdir(parents=True, exist_ok=True)
+    (workspace / "download_reports").mkdir(parents=True, exist_ok=True)
+
+    write_json(papers, out)
+    by_pub = Counter(p["publisher"] for p in papers)
+    missing_doi = sum(1 for p in papers if not p["doi"])
+    print(f"Success! Parsed {len(papers)} papers -> {out}")
+    print(f"  Folders created ({len(folders)}): {', '.join(folders)}")
+    print(f"  By publisher: {dict(by_pub)} | missing_doi={missing_doi}")
+
+
+# ---------------------------------------------------------------------------
+# Module 2: Crossref Polite Rate-Limited PII Resolver (stdlib urllib + lock)
+# ---------------------------------------------------------------------------
+
+class RateLimitError(Exception):
+    """Raised when an external API returns HTTP 429 after retries."""
+
+
+class CrossProcessRateLimiter:
+    """File-backed monotonic rate limiter safe across concurrent subagents."""
+
+    def __init__(self, key: str, requests_per_second: float):
+        self.delay = 1.0 / max(requests_per_second, 0.1)
+        self.lock_file = Path(tempfile.gettempdir()) / f"campus_dl_rl_{key}.stamp"
+        self._last_local = 0.0
+
+    def wait(self) -> None:
+        now_wall = time.time()
+        try:
+            if self.lock_file.exists():
+                prev = float(self.lock_file.read_text(encoding="utf-8").strip() or "0")
+                wait_s = self.delay - (now_wall - prev)
+                if 0 < wait_s < 60:
+                    time.sleep(wait_s)
+        except OSError:
+            pass
+        elapsed = time.monotonic() - self._last_local
+        if elapsed < self.delay:
+            time.sleep(self.delay - elapsed)
+        self._last_local = time.monotonic()
+        try:
+            self.lock_file.write_text(f"{time.time():.6f}", encoding="utf-8")
+        except OSError:
+            pass
+
+
+class CrossrefPIIClient:
+    """Resolve Elsevier DOIs (10.1016/*) to PIIs via Crossref + doi.org fallback."""
+
+    BASE_URL = "https://api.crossref.org/works"
+    REQUESTS_PER_SECOND = 8.0
+
+    def __init__(self, mailto: str = "campus-paper-downloader@example.org"):
+        self.mailto = mailto
+        self.ssl_ctx = build_ssl_context()
+        self.limiter = CrossProcessRateLimiter("crossref", self.REQUESTS_PER_SECOND)
+        self.headers = {
+            "User-Agent": f"CampusPaperDownloader/1.0 (mailto:{mailto})",
+            "Accept": "application/json",
+        }
+
+    def _get_json(self, url: str, retries: int = 3) -> dict[str, Any]:
+        for attempt in range(retries):
+            self.limiter.wait()
+            req = urllib.request.Request(url, headers=self.headers)
+            try:
+                with urllib.request.urlopen(req, timeout=20, context=self.ssl_ctx) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                body = ""
+                try:
+                    body = e.read().decode("utf-8", errors="replace")[:500]
+                except OSError:
+                    body = str(e.reason)
+                if e.code == 429:
+                    ra = e.headers.get("Retry-After") if e.headers else None
+                    wait = int(ra) if ra and ra.isdigit() else 2 ** (attempt + 1)
+                    print(f"Rate limited (429) on {url}, waiting {wait}s...", file=sys.stderr)
+                    if attempt == retries - 1:
+                        raise RateLimitError(
+                            f"HTTP 429 from {url} (limit={self.REQUESTS_PER_SECOND} req/s, Retry-After={ra}): {body}"
+                        ) from e
+                    time.sleep(min(wait, 30))
+                    continue
+                if e.code >= 500:
+                    wait = 2 ** attempt
+                    print(f"Server error {e.code} on {url}, retrying in {wait}s...", file=sys.stderr)
+                    if attempt == retries - 1:
+                        raise RuntimeError(f"HTTP {e.code} from {url} after {retries} retries: {body}") from e
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError(f"HTTP {e.code} from {url}: {body}") from e
+            except urllib.error.URLError as e:
+                if attempt == retries - 1:
+                    raise RuntimeError(f"Network error on {url}: {e}") from e
+                time.sleep(2 ** attempt)
+        return {}
+
+    def resolve_pii(self, doi: str) -> str:
+        url = f"{self.BASE_URL}/{urllib.parse.quote(doi, safe='')}"
+        try:
+            msg = self._get_json(url).get("message", {})
+            for alt in msg.get("alternative-id") or []:
+                if re.match(r"^S[0-9A-Z]{10,}$", str(alt)):
+                    return str(alt).upper()
+            for lk in msg.get("link") or []:
+                m = re.search(r"pii/(S[0-9A-Z]{10,})", str(lk.get("URL", "")), re.I)
+                if m:
+                    return m.group(1).upper()
+        except RateLimitError:
+            raise
+        except RuntimeError as e:
+            print(f"Crossref miss for {doi}: {e}", file=sys.stderr)
+
+        # Fallback: single HEAD/GET redirect check via doi.org
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.ssl_ctx))
+        req = urllib.request.Request(f"https://doi.org/{doi}", headers=self.headers)
+        try:
+            opener.open(req, timeout=15)
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location", "") if e.headers else ""
+            m = re.search(r"pii/(S[0-9A-Z]{10,})", loc, re.I)
+            if m:
+                return m.group(1).upper()
+        except Exception:
+            pass
+        return ""
+
+
+def cmd_resolve_pii(args: argparse.Namespace) -> None:
+    papers = json.loads(Path(args.papers).read_text(encoding="utf-8"))
+    out = Path(args.output)
+    existing: dict[str, str] = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+
+    targets = [
+        p for p in papers
+        if publisher_from_doi(p.get("doi", "")) == "elsevier" and str(p["index"]) not in existing
+    ]
+    if args.limit > 0:
+        targets = targets[: args.limit]
+
+    client = CrossrefPIIClient(mailto=args.mailto)
+    resolved_now = 0
+    missing: list[int] = []
+    for p in targets:
+        pii = client.resolve_pii(p["doi"])
+        if pii:
+            existing[str(p["index"])] = pii
+            resolved_now += 1
+        else:
+            missing.append(p["index"])
+        if resolved_now and resolved_now % 25 == 0:
+            write_json(existing, out)
+
+    write_json(existing, out)
+    print(f"Success! Elsevier PIIs saved to {out} (total={len(existing)}, newly_resolved={resolved_now}, missing={len(missing)})")
+    if missing:
+        print(f"  Missing indices: {missing[:20]}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Module 3: Strict First-3-Pages PDF Content Verifier
+# ---------------------------------------------------------------------------
+
+class PDFVerifier:
+    """Verifies PDF integrity and matches first-3-pages content to paper metadata."""
+
+    @staticmethod
+    def _extract_first_pages(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str]:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        npages = len(reader.pages)
+        txt = " ".join((reader.pages[i].extract_text() or "") for i in range(min(max_pages, npages)))
+        return npages, re.sub(r"-\s+", "", fold_ascii(txt))
+
+    @staticmethod
+    def score_text(low_text: str, paper: dict[str, Any]) -> tuple[bool, float, str]:
+        title = paper.get("title") or ""
+        if not title or len(low_text.strip()) < 80:
+            return True, 1.0, "ok(minimal_metadata_or_scanned)"
+
+        kws = [w for w in re.findall(r"[a-z0-9]+", fold_ascii(title)) if len(w) >= 3 and w not in STOPWORDS]
+        matched_kw = sum(1 for k in kws if k in low_text)
+        kw_ratio = matched_kw / len(kws) if kws else 1.0
+
+        surnames = []
+        for a in re.split(r"[;,]", paper.get("authors") or ""):
+            parts = [x.strip() for x in re.split(r"\s+", fold_ascii(a).strip()) if len(x.strip()) >= 3]
+            if parts:
+                surnames.append(parts[-1])
+        matched_auth = sum(1 for s in surnames if s in low_text)
+        auth_ratio = matched_auth / len(surnames) if surnames else 1.0
+
+        # Accept if (title >= 60% AND >= 1 author matches) OR strong title >= 85% (handles garbled legacy PDF fonts)
+        ok = (kw_ratio >= 0.60 and (not surnames or matched_auth > 0)) or (kw_ratio >= 0.85 and len(kws) >= 4)
+        score = auth_ratio * 2.0 + kw_ratio * 3.0
+        detail = f"kw={matched_kw}/{len(kws)},auth={matched_auth}/{len(surnames)}"
+        return ok, score, detail
+
+    @classmethod
+    def verify_bytes(cls, data: bytes, paper: dict[str, Any], min_pages: int = 2) -> tuple[bool, int, str]:
+        if not data or len(data) < 15_000:
+            return False, 0, f"too_small:{len(data)}"
+        if b"%PDF-" not in data[:1024]:
+            return False, 0, "not_pdf_magic"
+        try:
+            npages, low = cls._extract_first_pages(data, max_pages=3)
+            if npages < min_pages:
+                return False, npages, f"too_few_pages:{npages}"
+            if npages <= 2 and any(
+                bad in low
+                for bad in ("access denied", "not authorized", "purchase pdf", "403 forbidden", "sign in to view")
+            ):
+                return False, npages, "paywall_stub"
+            ok, _, detail = cls.score_text(low, paper)
+            return ok, npages, f"{'ok' if ok else 'mismatch'}({detail})"
+        except Exception as e:
+            return False, 0, f"pypdf_err:{type(e).__name__}"
+
+    @classmethod
+    def match_zip_entry(
+        cls,
+        pdf_bytes: bytes,
+        entry_name: str,
+        candidate_indices: list[int],
+        papers_by_idx: dict[int, dict[str, Any]],
+        idx_by_pii: dict[str, int],
+    ) -> tuple[dict[str, Any] | None, int, str]:
+        if not pdf_bytes or len(pdf_bytes) < 15_000 or b"%PDF-" not in pdf_bytes[:1024]:
+            return None, 0, f"invalid_pdf_bytes:{len(pdf_bytes)}"
+
+        # 1. Exact PII in ZIP entry filename if present
+        m = re.search(r"(S[0-9A-Z]{10,})", entry_name.upper())
+        if m and m.group(1) in idx_by_pii:
+            idx = idx_by_pii[m.group(1)]
+            if idx in candidate_indices and idx in papers_by_idx:
+                ok, pages, msg = cls.verify_bytes(pdf_bytes, papers_by_idx[idx])
+                if ok:
+                    return papers_by_idx[idx], pages, f"pii_match:{msg}"
+                return None, pages, f"pii_verify_fail(#{idx}):{msg}"
+
+        # 2. Best-score first-3-pages content match across candidate_indices
+        try:
+            npages, low = cls._extract_first_pages(pdf_bytes, max_pages=3)
+            if npages < 2:
+                return None, npages, f"too_few_pages:{npages}"
+        except Exception as e:
+            return None, 0, f"pypdf_err:{type(e).__name__}"
+
+        best: tuple[float, dict[str, Any], int, str] | None = None
+        ename_words = set(re.findall(r"[a-z0-9]{4,}", fold_ascii(entry_name)))
+        for idx in candidate_indices:
+            paper = papers_by_idx.get(idx)
+            if not paper:
+                continue
+            ok, score, detail = cls.score_text(low, paper)
+            if ok:
+                t_words = set(re.findall(r"[a-z0-9]{4,}", fold_ascii(paper.get("title") or "")))
+                bonus = 0.5 * (len(ename_words & t_words) / max(1, len(ename_words)))
+                total = score + bonus
+                if best is None or total > best[0]:
+                    best = (total, paper, npages, f"content_match:ok({detail})")
+        if best:
+            return best[1], best[2], best[3]
+        return None, npages, f"unmatched_entry:{entry_name}"
+
+
+# ---------------------------------------------------------------------------
+# Module 4: Localhost-Only (127.0.0.1) Verified PDF/ZIP Receiver Server
+# ---------------------------------------------------------------------------
+
+def save_atomic(workspace: Path, paper: dict[str, Any], data: bytes) -> Path:
+    dest_dir = workspace / paper["folder"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / paper["filename"]
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+    return dest
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    workspace = Path(args.workspace)
+    papers_list = json.loads(Path(args.papers).read_text(encoding="utf-8"))
+    papers_by_idx = {int(p["index"]): p for p in papers_list}
+    pii_by_idx: dict[int, str] = {}
+    idx_by_pii: dict[str, int] = {}
+    if args.piis and Path(args.piis).exists():
+        raw = json.loads(Path(args.piis).read_text(encoding="utf-8"))
+        for k, v in raw.items():
+            pii_by_idx[int(k)] = str(v).upper()
+            idx_by_pii[str(v).upper()] = int(k)
+
+    class ReceiverHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *a: Any) -> None:
+            pass
+
+        def _cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/ping":
+                self._send_json(200, {"ok": True, "papers": len(papers_by_idx), "piis": len(pii_by_idx)})
+                return
+            if parsed.path in ("/queue", "/elsevier_queue"):
+                pub_filter = "elsevier" if parsed.path == "/elsevier_queue" else (qs.get("publisher", ["all"])[0]).lower()
+                queue = []
+                for idx in sorted(papers_by_idx):
+                    p = papers_by_idx[idx]
+                    pub = publisher_from_doi(p.get("doi", ""))
+                    if pub_filter != "all" and pub != pub_filter:
+                        continue
+                    fp = workspace / p["folder"] / p["filename"]
+                    if fp.exists():
+                        continue
+                    if pub == "elsevier" and idx not in pii_by_idx:
+                        continue
+                    queue.append({
+                        "index": idx,
+                        "doi": p.get("doi", ""),
+                        "pii": pii_by_idx.get(idx, ""),
+                        "title": p.get("title", ""),
+                        "folder": p["folder"],
+                        "publisher": pub,
+                    })
+                self._send_json(200, queue)
+                return
+            if parsed.path == "/helper_pii":
+                excl = (qs.get("exclude", [""])[0]).upper()
+                helper = next((v for v in pii_by_idx.values() if v != excl), "")
+                self._send_json(200, {"pii": helper})
+                return
+            self._send_json(404, {"ok": False, "err": "not_found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            length = int(self.headers.get("Content-Length", "0"))
+            data = self.rfile.read(length) if length > 0 else b""
+
+            if parsed.path == "/save_zip":
+                cand_indices = [int(x) for x in qs.get("indices", [""])[0].split(",") if x.strip().isdigit()]
+                saved, rejected = [], []
+                try:
+                    if data[:4] == b"%PDF":
+                        paper, pages, msg = PDFVerifier.match_zip_entry(
+                            data, "single.pdf", cand_indices, papers_by_idx, idx_by_pii
+                        )
+                        if paper:
+                            save_atomic(workspace, paper, data)
+                            saved.append({"index": paper["index"], "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
+                            print(f"[SAVED-1] #{paper['index']:3d} ({pages:2d}p, {len(data)//1024:4d}KB) {msg}", flush=True)
+                        else:
+                            rejected.append({"entry": "single.pdf", "msg": msg})
+                    else:
+                        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                            for name in zf.namelist():
+                                if not name.lower().endswith(".pdf"):
+                                    continue
+                                pdf_bytes = zf.read(name)
+                                paper, pages, msg = PDFVerifier.match_zip_entry(
+                                    pdf_bytes, name, cand_indices, papers_by_idx, idx_by_pii
+                                )
+                                if paper:
+                                    save_atomic(workspace, paper, pdf_bytes)
+                                    saved.append({
+                                        "index": paper["index"],
+                                        "pages": pages,
+                                        "size_kb": round(len(pdf_bytes) / 1024, 1),
+                                        "msg": msg,
+                                        "entry": name,
+                                    })
+                                    print(f"[ZIP-SAVED] #{paper['index']:3d} ({pages:2d}p, {len(pdf_bytes)//1024:4d}KB) {msg}", flush=True)
+                                else:
+                                    rejected.append({"entry": name, "size_kb": round(len(pdf_bytes) / 1024, 1), "msg": msg})
+                                    print(f"[ZIP-REJECT] {name} -> {msg}", flush=True)
+                    self._send_json(200, {
+                        "ok": True,
+                        "zip_kb": round(len(data) / 1024, 1),
+                        "saved_count": len(saved),
+                        "rejected_count": len(rejected),
+                        "saved": saved,
+                        "rejected": rejected,
+                    })
+                except Exception as e:
+                    err = {"ok": False, "zip_kb": round(len(data) / 1024, 1), "err": f"{type(e).__name__}: {e}"}
+                    print(f"[ZIP-ERR] {err}", flush=True)
+                    self._send_json(200, err)
+                return
+
+            idx = int(qs.get("index", ["0"])[0])
+            paper = papers_by_idx.get(idx)
+            if not paper:
+                self._send_json(200, {"ok": False, "index": idx, "msg": "unknown_index"})
+                return
+            ok, pages, msg = PDFVerifier.verify_bytes(data, paper)
+            if ok:
+                save_atomic(workspace, paper, data)
+                print(f"[SAVED] #{idx:3d} ({pages:2d}p, {len(data)//1024:4d}KB) {msg}", flush=True)
+                self._send_json(200, {"ok": True, "index": idx, "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
+            else:
+                print(f"[REJECT] #{idx:3d} ({len(data)//1024}KB) {msg}", flush=True)
+                self._send_json(200, {"ok": False, "index": idx, "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
+
+    srv = HTTPServer((args.host, args.port), ReceiverHandler)
+    print(f"Campus PDF+ZIP Receiver listening on http://{args.host}:{args.port} (papers={len(papers_by_idx)}, piis={len(pii_by_idx)})", flush=True)
+    srv.serve_forever()
+
+
+# ---------------------------------------------------------------------------
+# Module 5: Full First-3-Pages Audit, Reporting & Non-Destructive DOCX Annotator
+# ---------------------------------------------------------------------------
+
+def cmd_audit(args: argparse.Namespace) -> None:
+    workspace = Path(args.workspace)
+    papers = json.loads(Path(args.papers).read_text(encoding="utf-8"))
+    by_key = {(p["folder"], p["filename"]): p for p in papers}
+    folders = sorted({p["folder"] for p in papers})
+
+    checked = 0
+    flagged: list[dict[str, Any]] = []
+    by_folder: dict[str, int] = {}
+
+    for fdr_name in folders:
+        fdr = workspace / fdr_name
+        if not fdr.exists():
+            by_folder[fdr_name] = 0
+            continue
+        cnt = 0
+        for fp in sorted(fdr.glob("*.pdf")):
+            cnt += 1
+            checked += 1
+            p = by_key.get((fdr_name, fp.name))
+            if not p:
+                flagged.append({"folder": fdr_name, "filename": fp.name, "reason": "unlisted_filename"})
+                continue
+            ok, pages, msg = PDFVerifier.verify_bytes(fp.read_bytes(), p, min_pages=args.min_pages)
+            if not ok or pages > args.max_pages:
+                reason = msg if not ok else f"suspect_too_long({pages}p>{args.max_pages}p)"
+                flagged.append({
+                    "index": p["index"],
+                    "folder": fdr_name,
+                    "filename": fp.name,
+                    "pages": pages,
+                    "size_kb": round(fp.stat().st_size / 1024, 1),
+                    "reason": reason,
+                })
+        by_folder[fdr_name] = cnt
+
+    result = {
+        "total_expected": len(papers),
+        "total_checked_on_disk": checked,
+        "flagged_count": len(flagged),
+        "by_folder": by_folder,
+        "flagged": flagged,
+    }
+    write_json(result, Path(args.output))
+    print(f"Success! Audit written to {args.output} (checked={checked}/{len(papers)}, flagged={len(flagged)})")
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    from pypdf import PdfReader  # type: ignore
+
+    workspace = Path(args.workspace)
+    papers = json.loads(Path(args.papers).read_text(encoding="utf-8"))
+    report_dir = Path(args.report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for p in papers:
+        fp = workspace / p["folder"] / p["filename"]
+        if fp.exists():
+            size_kb = round(fp.stat().st_size / 1024, 1)
+            try:
+                pages = len(PdfReader(str(fp)).pages)
+            except Exception:
+                pages = 0
+            status = "downloaded"
+        else:
+            size_kb, pages, status = 0.0, 0, "missing"
+        rows.append({
+            "index": p["index"],
+            "folder": p["folder"],
+            "publisher": publisher_from_doi(p.get("doi", "")),
+            "status": status,
+            "pages": pages,
+            "size_kb": size_kb,
+            "doi": p.get("doi", ""),
+            "url": p.get("url", ""),
+            "title": p.get("title", ""),
+            "authors": p.get("authors", ""),
+            "journal_info": p.get("journal_info", ""),
+            "filename": p["filename"],
+        })
+
+    write_json(rows, report_dir / "summary.json")
+    fields = ["index", "folder", "publisher", "status", "pages", "size_kb", "doi", "url", "title", "authors", "journal_info", "filename"]
+    with open(report_dir / "summary.csv", "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+
+    missing_rows = [r for r in rows if r["status"] != "downloaded"]
+    with open(report_dir / "remaining.csv", "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(missing_rows)
+
+    ok_cnt = len(rows) - len(missing_rows)
+    print(f"Success! Reports written to {report_dir} (downloaded={ok_cnt}/{len(rows)}, remaining={len(missing_rows)})")
+
+
+def cmd_annotate_docx(args: argparse.Namespace) -> None:
+    inp = Path(args.input)
+    out = Path(args.output)
+    if inp.resolve() == out.resolve():
+        raise RuntimeError("Refusing to overwrite original .docx! Specify a separate --output path.")
+    summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
+    missing_indices = {int(r["index"]) for r in summary if r.get("status") not in ("downloaded", "verified_downloaded")}
+
+    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    ET.register_namespace("w", ns_w)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(inp, "r") as zin:
+        xml_bytes = zin.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        body = root.find(f"{{{ns_w}}}body")
+        annotated = 0
+        if body is not None:
+            for p in body.findall(f"{{{ns_w}}}p"):
+                txt = "".join(t.text or "" for t in p.findall(f".//{{{ns_w}}}t")).strip()
+                m = re.match(r"^(\d+)\.\s+", txt)
+                if m and int(m.group(1)) in missing_indices and args.marker not in txt:
+                    run = ET.SubElement(p, f"{{{ns_w}}}r")
+                    t_el = ET.SubElement(run, f"{{{ns_w}}}t")
+                    t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    t_el.text = f" {args.marker}"
+                    annotated += 1
+        new_xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == "word/document.xml":
+                    zout.writestr(item, new_xml)
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+
+    print(f"Success! Annotated {annotated} undownloaded entries -> {out}")
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Campus Paper Downloader CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_parse = sub.add_parser("parse", help="Parse .docx/.csv/.xlsx/.txt task list into papers.json")
+    p_parse.add_argument("--input", required=True, help="Path to input task list")
+    p_parse.add_argument("--workspace", required=True, help="Target download root directory")
+    p_parse.add_argument("--output", required=True, help="Output papers.json path")
+
+    p_pii = sub.add_parser("resolve-pii", help="Resolve Elsevier DOIs to PIIs via Crossref polite API")
+    p_pii.add_argument("--papers", required=True, help="Path to papers.json")
+    p_pii.add_argument("--output", required=True, help="Output elsevier_piis.json path")
+    p_pii.add_argument("--limit", type=int, required=True, help="Max DOIs to resolve (0 = all remaining)")
+    p_pii.add_argument("--mailto", default="campus-paper-downloader@example.org", help="Polite pool contact email")
+
+    p_srv = sub.add_parser("serve", help="Start localhost-only strict PDF/ZIP verification receiver")
+    p_srv.add_argument("--papers", required=True, help="Path to papers.json")
+    p_srv.add_argument("--piis", default="", help="Optional path to elsevier_piis.json")
+    p_srv.add_argument("--workspace", required=True, help="Target download root directory")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=18999, help="Listen port (default: 18999)")
+
+    p_aud = sub.add_parser("audit", help="Audit all downloaded PDFs across first 3 pages")
+    p_aud.add_argument("--papers", required=True, help="Path to papers.json")
+    p_aud.add_argument("--workspace", required=True, help="Target download root directory")
+    p_aud.add_argument("--output", required=True, help="Output audit_report.json path")
+    p_aud.add_argument("--min-pages", type=int, default=4, help="Minimum expected pages (default: 4)")
+    p_aud.add_argument("--max-pages", type=int, default=65, help="Maximum expected pages before flagging (default: 65)")
+
+    p_rep = sub.add_parser("report", help="Reconcile disk state and write CSV/JSON reports")
+    p_rep.add_argument("--papers", required=True, help="Path to papers.json")
+    p_rep.add_argument("--workspace", required=True, help="Target download root directory")
+    p_rep.add_argument("--report-dir", required=True, help="Output directory for summary.csv/remaining.csv/summary.json")
+
+    p_ann = sub.add_parser("annotate-docx", help="Create a non-destructive .docx copy annotating undownloaded entries")
+    p_ann.add_argument("--input", required=True, help="Original .docx path (read-only)")
+    p_ann.add_argument("--summary", required=True, help="Path to summary.json")
+    p_ann.add_argument("--output", required=True, help="Output annotated .docx path")
+    p_ann.add_argument("--marker", default="（无法下载）", help="Marker appended to undownloaded entries")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    dispatch = {
+        "parse": cmd_parse,
+        "resolve-pii": cmd_resolve_pii,
+        "serve": cmd_serve,
+        "audit": cmd_audit,
+        "report": cmd_report,
+        "annotate-docx": cmd_annotate_docx,
+    }
+    try:
+        dispatch[args.command](args)
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
