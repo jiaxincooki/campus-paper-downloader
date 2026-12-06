@@ -85,6 +85,9 @@ bare `python` or `python3`). Replace `<SKILL_DIR>` with the installed path of
 this skill and `<WORKSPACE>` with the user's target download directory:
 
 ```powershell
+# 0. Preflight campus network / DNS / proxy doctor (3 seconds on any new machine)
+uv run --with certifi python "<SKILL_DIR>/scripts/campus_dl.py" diagnose
+
 # 1. Parse task list (.docx / .csv / .xlsx / .txt DOI list) and create folders
 uv run --with pypdf python "<SKILL_DIR>/scripts/campus_dl.py" parse `
   --input "<WORKSPACE>/task_list.docx" `
@@ -133,20 +136,23 @@ uv run python "<SKILL_DIR>/scripts/campus_dl.py" annotate-docx `
 3. Group remaining DOIs by publisher prefix (`10.1016` Elsevier, `10.1080`
    Taylor & Francis, `10.1287` INFORMS, etc.).
 
-### Step 2: Preflight Campus IP & Proxy Split-Routing
-Read `references/proxy_routing_guide.md` when outbound publisher requests show
-an overseas/datacenter IP instead of the campus IP:
-1. Open 1 background test tab per publisher in the user's Chrome via
-   `chrome-devtools` `new_page(background=True)`.
-2. Check if the publisher recognizes the campus IP or shows a foreign proxy IP.
-3. If a personal proxy/TUN (v2rayN / Clash) is hijacking publisher traffic,
-   explain clearly and—only with user consent + backup—add publisher domains
+### Step 2: Preflight Campus IP, DNS/QUIC & Proxy Split-Routing
+Read `references/proxy_routing_guide.md` and run `campus_dl.py diagnose` FIRST
+on any new machine:
+1. **Bare campus network (no proxy) cannot open ScienceDirect**: Switch IPv4
+   DNS to `119.29.29.29` (backup `223.5.5.5`), disable Chrome QUIC at
+   `chrome://flags/#enable-quic` -> `Disabled`, and disable IPv6 if CERNET
+   IPv6 hangs.
+2. **Proxy/TUN active (v2rayN/Clash)**: If `diagnose` or a background test tab
+   shows an overseas datacenter IP instead of campus IP, explain clearly and—
+   only with user consent + config backup—add publisher domains
    (`sciencedirect.com`, `elsevier.com`, `els-cdn.com`, `sciencedirectassets.com`,
    `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `doi.org`) to `DIRECT`
    while leaving Google/AI proxy rules untouched.
-4. If any publisher shows a first-time human verification gate in Chrome, STOP
-   and ask the user to click through those tabs directly in their visible Chrome
-   window.
+3. Open 1 background test tab per publisher in the user's Chrome via
+   `chrome-devtools` `new_page(background=True)`. If any publisher shows a
+   first-time human verification gate in Chrome, STOP and ask the user to click
+   through those tabs directly in their visible Chrome window.
 
 ### Step 3: Resolve PIIs & Launch Local Verification Receiver
 1. If Elsevier (`10.1016/*`) papers exist, run `campus_dl.py resolve-pii`
@@ -193,6 +199,9 @@ See `scripts/campus_dl.py --help` or `<subcommand> --help`. Every subcommand
 writes JSON/CSV/DOCX output to files and prints only concise progress lines to
 stdout:
 
+- `diagnose`: Checks outbound IP/ISP, proxy settings, publisher DNS (IPv4/IPv6),
+  and TCP 443 connectivity; flags both proxy-hijack and bare-campus DNS/QUIC
+  issues in seconds.
 - `parse`: Supports `.docx` (structured tasks & free-form DOI/title lists),
   `.csv`, `.xlsx`, and `.txt` (one DOI per line).
 - `resolve-pii`: Uses polite Crossref API (`mailto:` header, monotonic

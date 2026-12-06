@@ -46,8 +46,16 @@ campus-paper-downloader/
 - Windows PowerShell：`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
 - macOS / Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`
 
-### 第 1 步：确认校园网直连
-如果电脑开着 v2rayN / Clash，务必把以下域名加入 **DIRECT（直连）** 规则（详细截图步骤见 `references/proxy_routing_guide.md`）：
+### 第 1 步：一键网络体检 & 确认校园网直连
+先跑 3 秒钟自带的网络体检命令，自动查出口 IP、DNS 和 443 连通性：
+```bash
+uv run --with certifi python campus-paper-downloader/scripts/campus_dl.py diagnose
+```
+- **如果你没开梯子（纯裸连校园网），却打不开 ScienceDirect**：
+  1. 把本机网卡的 IPv4 DNS 改成 **`119.29.29.29`**（备用 **`223.5.5.5`**）——多数高校默认 DNS 解析 Cloudflare 节点极易超时，改完通常立刻秒开；
+  2. Chrome 地址栏打开 `chrome://flags/#enable-quic`，把 **Experimental QUIC protocol** 设为 **Disabled** 并重启浏览器（校园网经常丢弃 UDP 443 导致转圈卡死）；
+  3. 若仍超时，临时在网卡属性里取消勾选 **IPv6** 即可。
+- **如果你开着 v2rayN / Clash 等代理/TUN**：务必把以下域名加入 **DIRECT（直连）** 规则（不要关掉整个梯子，详细步骤见 `references/proxy_routing_guide.md`）：
 ```text
 sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com,
 tandfonline.com, taylorfrancis.com, informs.org, doi.org

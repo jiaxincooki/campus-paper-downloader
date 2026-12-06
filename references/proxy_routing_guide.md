@@ -1,6 +1,48 @@
-# Campus Network & Proxy Split-Routing Guide
+# Campus Network, Bare-Direct DNS/QUIC & Proxy Split-Routing Guide
 
-## Why Publishers Fail Even When You Are Physically on Campus
+Run the built-in 3-second preflight doctor first on any new computer:
+
+```bash
+uv run --with certifi python scripts/campus_dl.py diagnose
+```
+
+---
+
+## Scenario 1: Bare Campus Network (NO Proxy) Cannot Open ScienceDirect / Cloudflare
+
+Even on a genuine campus network with NO proxy installed, ScienceDirect
+(Cloudflare-hosted) frequently hangs or times out while a split-routed proxy
+client opens it instantly. Three campus/CERNET quirks explain 95% of cases:
+
+1. **Campus default DNS resolves suboptimal / slow edge nodes** (or returns
+   broken IPv6 records):
+   - **Fix**: Set your network adapter's **IPv4 DNS** to Tencent DNSPod
+     **`119.29.29.29`** (secondary: AliDNS **`223.5.5.5`**). On Windows:
+     `控制面板 -> 网络和共享中心 -> 更改适配器设置 -> 右键网卡属性 -> IPv4 -> 使用下面的 DNS 服务器地址`.
+2. **Campus/CERNET drops or throttles Chrome QUIC (`UDP 443` / HTTP/3)**:
+   - Chrome defaults to QUIC over UDP 443 for Cloudflare sites; when UDP 443 is
+     throttled on campus networks, tabs hang indefinitely.
+   - **Fix**: Open `chrome://flags/#enable-quic` in Chrome, set
+     **Experimental QUIC protocol** to **Disabled**, and relaunch Chrome (forces
+     reliable TCP 443 HTTPS).
+3. **Unstable IPv6 priority on CERNET**:
+   - **Fix**: If pages still time out after fixing DNS & QUIC, temporarily
+     uncheck **Internet Protocol Version 6 (TCP/IPv6)** in your Windows network
+     adapter properties so traffic stays on IPv4.
+4. **Stale Windows System Proxy toggle**:
+   - If a proxy client was closed improperly, Windows `设置 -> 网络和 Internet -> 代理`
+     may still point to a dead `127.0.0.1` port — switch it OFF if no proxy is
+     running.
+
+> **Chrome Private Network Access Prompt**: When a webpage on
+> `https://www.sciencedirect.com` or `https://www.tandfonline.com` sends a
+> verified PDF to your local `http://127.0.0.1:18999` receiver, newer Chrome
+> versions may display a one-time prompt asking permission to access local
+> network devices — click **Allow (允许)**.
+
+---
+
+## Scenario 2: Proxy / TUN Active (v2rayN / Clash) Hijacking Publisher Traffic
 
 When a personal proxy/VPN tool (such as **v2rayN + sing-box TUN** or **Clash /
 Clash Verge / Mihomo**) is active:

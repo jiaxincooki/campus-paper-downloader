@@ -2,6 +2,7 @@
 """Campus Paper Downloader CLI (decoupled, portable, zero hardcoded paths).
 
 Subcommands:
+  diagnose       Check campus IP, proxy settings, DNS, IPv6, and TCP 443 reachability.
   parse          Parse .docx / .csv / .xlsx / .txt task lists into papers.json.
   resolve-pii    Resolve Elsevier DOIs (10.1016/*) to PIIs via Crossref polite API.
   serve          Run localhost-only (127.0.0.1) strict PDF/ZIP receiver & queue server.
@@ -23,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import ssl
 import sys
 import tempfile
@@ -892,12 +894,139 @@ def cmd_annotate_docx(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Module 0: Preflight Network & Campus Routing Diagnostics
+# ---------------------------------------------------------------------------
+
+def _detect_system_proxy() -> dict[str, Any]:
+    env_proxies = {
+        k: os.environ.get(k)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        if os.environ.get(k)
+    }
+    win_proxy: dict[str, Any] = {}
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                for name in ("ProxyEnable", "ProxyServer"):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, name)
+                        win_proxy[name] = val
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    return {"env": env_proxies, "windows_registry": win_proxy}
+
+
+def _check_host(host: str, timeout: float = 5.0) -> dict[str, Any]:
+    res: dict[str, Any] = {"host": host, "ipv4": [], "ipv6": [], "tcp_443_ok": False, "tcp_ms": None, "error": ""}
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        res["ipv4"] = sorted({i[4][0] for i in infos if i[0] == socket.AF_INET})
+        res["ipv6"] = sorted({i[4][0] for i in infos if i[0] == socket.AF_INET6})
+    except Exception as e:
+        res["error"] = f"dns_error: {e}"
+        return res
+
+    target_ip = res["ipv4"][0] if res["ipv4"] else (res["ipv6"][0] if res["ipv6"] else "")
+    if not target_ip:
+        res["error"] = "no_ip_resolved"
+        return res
+
+    t0 = time.monotonic()
+    try:
+        af = socket.AF_INET6 if ":" in target_ip else socket.AF_INET
+        with socket.socket(af, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect((target_ip, 443))
+        res["tcp_443_ok"] = True
+        res["tcp_ms"] = round((time.monotonic() - t0) * 1000, 1)
+    except Exception as e:
+        res["error"] = f"tcp_443_error({target_ip}): {e}"
+    return res
+
+
+def cmd_diagnose(args: argparse.Namespace) -> None:
+    report: dict[str, Any] = {
+        "proxy": _detect_system_proxy(),
+        "public_ip": {},
+        "hosts": [],
+        "recommendations": [],
+    }
+    try:
+        req = urllib.request.Request(
+            "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,isp,org,as,query",
+            headers={"User-Agent": "CampusPaperDownloader/1.1"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            report["public_ip"] = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        report["public_ip"] = {"status": "error", "error": str(e)}
+
+    for h in ("www.sciencedirect.com", "www.tandfonline.com", "pubsonline.informs.org", "api.crossref.org"):
+        report["hosts"].append(_check_host(h))
+
+    recs: list[str] = []
+    ip_info = report["public_ip"]
+    cc = (ip_info.get("countryCode") or "").upper()
+    isp_str = f"{ip_info.get('isp', '')} {ip_info.get('org', '')} {ip_info.get('as', '')}"
+    if cc and cc != "CN":
+        recs.append(
+            f"Outbound IP ({ip_info.get('query')}, {cc} / {isp_str.strip()}) looks like an overseas proxy/VPN. "
+            "Add publisher domains (sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com, "
+            "tandfonline.com, taylorfrancis.com, informs.org, doi.org) to DIRECT rules in v2rayN/Clash without turning off your whole proxy."
+        )
+    elif ip_info.get("status") != "success":
+        recs.append("Could not query public IP; verify campus network portal login or local proxy health.")
+
+    sd = next((x for x in report["hosts"] if x["host"] == "www.sciencedirect.com"), {})
+    if not sd.get("ipv4") or not sd.get("tcp_443_ok"):
+        recs.append(
+            "www.sciencedirect.com DNS/TCP443 check failed! On bare campus network: "
+            "(1) Set IPv4 DNS to 119.29.29.29 (backup 223.5.5.5); "
+            "(2) Disable Chrome QUIC at chrome://flags/#enable-quic -> Disabled; "
+            "(3) Temporarily disable IPv6 on your network adapter if campus IPv6 hangs."
+        )
+    elif sd.get("ipv6"):
+        recs.append(
+            "www.sciencedirect.com resolved both IPv4 and IPv6. If Chrome hangs on bare campus network, "
+            "set IPv4 DNS to 119.29.29.29, disable chrome://flags/#enable-quic, and try disabling IPv6."
+        )
+
+    if not recs:
+        recs.append("Network looks healthy for campus downloads! If Chrome still hangs on ScienceDirect, disable chrome://flags/#enable-quic.")
+
+    report["recommendations"] = recs
+    if args.output:
+        write_json(report, Path(args.output))
+
+    print("=== Campus Paper Downloader Network Diagnostics ===")
+    print(f"Public IP: {ip_info.get('query', '?')} | {ip_info.get('country', '?')} | ISP/Org: {isp_str.strip() or '?'}")
+    print(f"Proxy detected: win_enabled={report['proxy']['windows_registry'].get('ProxyEnable', 0)} env={list(report['proxy']['env'].keys())}")
+    for h in report["hosts"]:
+        st = f"OK ({h['tcp_ms']}ms)" if h["tcp_443_ok"] else f"FAIL ({h['error']})"
+        print(f"  {h['host']:26s} | IPv4={h['ipv4'][:2]} | IPv6_cnt={len(h['ipv6'])} | TCP443={st}")
+    print("Recommendations:")
+    for r in recs:
+        print(f"  - {r}")
+    if args.output:
+        print(f"Success! Diagnostic report written to: {args.output}")
+
+
+# ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Campus Paper Downloader CLI")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_diag = sub.add_parser("diagnose", help="Check campus IP, proxy, DNS, IPv6, and publisher TCP 443 health")
+    p_diag.add_argument("--output", default="", help="Optional output JSON report path")
 
     p_parse = sub.add_parser("parse", help="Parse .docx/.csv/.xlsx/.txt task list into papers.json")
     p_parse.add_argument("--input", required=True, help="Path to input task list")
@@ -942,6 +1071,7 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     dispatch = {
+        "diagnose": cmd_diagnose,
         "parse": cmd_parse,
         "resolve-pii": cmd_resolve_pii,
         "serve": cmd_serve,
