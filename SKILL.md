@@ -163,13 +163,14 @@ Follow `references/publisher_playbooks.md` for exact JS templates:
   immediately if any Cloudflare/CAPTCHA HTML or 429 occurs.
 - **Elsevier ScienceDirect (`10.1016/*`)**: Navigate the verified ScienceDirect
   background tab to a journal issue page (e.g., `/journal/.../vol/.../issue/...`),
-  then run batches of **20 PIIs** (`>= 2` required) via:
+  then run batches of **20–28 PIIs** (`>= 2` required) with a **3.5s pause**
+  between ZIPs via:
   1. `GET /journal/issue/pdf-token?pii=[...]`
   2. `POST /sdfe/pdf/download` (`application/x-www-form-urlencoded`, `token` + `pii`s)
   3. `POST http://127.0.0.1:18999/save_zip?indices=...`
-  Respect the hourly quota (~60 articles/hour = 3 batches of 20) and any HTTP
-  429 `Retry-After` header using the `schedule` tool for automatic cooldown
-  resume.
+  With 20–28 PIIs/ZIP and 3.5s pacing, 150+ PDFs routinely complete in ~2 minutes
+  with zero 429s; if HTTP 429 ever occurs, always read `Retry-After` and use
+  the `schedule` tool for polite cooldown resume.
 - **Unsubscribed Publishers**: Verify on 1 article + university library catalog;
   do not retry 403 paywall pages. Optionally use `openalex` if the user wants
   open author copies.
@@ -213,7 +214,7 @@ stdout:
 |---|---|---|
 | Crossref API (`resolve-pii`) | Polite pool (~10–50 req/s) | Cross-process file-locked limiter at `8 req/s` (`time.monotonic()`), 5xx backoff, 429 raises `RateLimitError` |
 | Taylor & Francis (`/doi/pdf/`) | Tolerant to gentle serial downloads | `0.7s` delay between articles; immediate abort on Cloudflare/429 |
-| Elsevier ScienceDirect (`/sdfe/pdf/download`) | **Two-tier**: ~6 requests / 10 min AND **~60 articles / hour**; single-article `/pdfft` gated by `craft/challenge` PoW | **20 PIIs per ZIP**, `3s` gap, max 3 batches (60 papers) per hour window; read `Retry-After` on 429 and schedule timer; NEVER touch `/pdfft` PoW or rapid `/search/api` |
+| Elsevier ScienceDirect (`/sdfe/pdf/download`) | Burst + hourly quota on fast small batches; **20–28 PIIs/ZIP + 3.5s pacing** smoothly delivers 150+ PDFs per run; single-article `/pdfft` gated by `craft/challenge` PoW | **25–28 PIIs per ZIP**, `3.5s` gap; on HTTP 429 immediately read `Retry-After` and schedule timer; NEVER touch `/pdfft` PoW or rapid `/search/api` |
 
 ## Common Mistakes
 

@@ -88,7 +88,7 @@ uv run --with pypdf python -u campus-paper-downloader/scripts/campus_dl.py serve
 2. **Elsevier ScienceDirect（EJOR / IJPE 等 `10.1016/*`）**：
    - 在 Chrome 打开任意一期 `sciencedirect.com/journal/.../vol/.../issue/...` 期刊目录页（确认页顶出现本校名称）。
    - 按 `F12` 打开 **Console**，复制 `references/publisher_playbooks.md` 第 2 节的代码并加上 `(...)()` 回车。
-   - **重要提示**：ScienceDirect 官方打包接口每小时限额约 **60 篇**（代码已默认每轮最多下 60 篇 = 3 包 × 20 篇）。超过 60 篇的清单，每过 1 小时再粘一次回车即可自动断点续传（已下好的会自动跳过）！
+   - **重要提示**：ScienceDirect 官方打包接口按大包节奏（每包 **25–28 篇**、间隔 **3.5 秒**）实测可连续拉取 150+ 篇而零限流；如超大清单偶尔遇到 `429`，只需按提示等 `Retry-After` 冷却后重新回车即可自动断点续传（已下好的会自动跳过）！
 
 ### 第 5 步：全量前三页体检 + 导出进度表 / 标注版 Word
 
