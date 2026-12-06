@@ -4,7 +4,8 @@
 Subcommands:
   diagnose       Check campus IP, proxy settings, DNS, IPv6, and TCP 443 reachability.
   parse          Parse .docx / .csv / .xlsx / .txt task lists into papers.json.
-  resolve-pii    Resolve Elsevier DOIs (10.1016/*) to PIIs via Crossref polite API.
+  resolve-pii    Resolve Elsevier DOIs (10.1016/*) to PIIs via Crossref batch polite API.
+  resolve-ieee   Resolve IEEE DOIs (10.1109/*) to IEEE Xplore arnumbers via doi.org.
   serve          Run localhost-only (127.0.0.1) strict PDF/ZIP receiver & queue server.
   audit          Audit all downloaded PDFs across pages 1-3 (title + author + pages).
   report         Reconcile disk state against papers.json into CSV/JSON reports.
@@ -28,6 +29,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -110,8 +112,10 @@ def build_ssl_context() -> ssl.SSLContext:
 
 def write_json(data: Any, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
+    tmp = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +381,7 @@ class CrossrefPIIClient:
         self.ssl_ctx = build_ssl_context()
         self.limiter = CrossProcessRateLimiter("crossref", self.REQUESTS_PER_SECOND)
         self.headers = {
-            "User-Agent": f"CampusPaperDownloader/1.0 (mailto:{mailto})",
+            "User-Agent": f"CampusPaperDownloader/1.3 (mailto:{mailto})",
             "Accept": "application/json",
         }
 
@@ -418,17 +422,24 @@ class CrossrefPIIClient:
                 time.sleep(2 ** attempt)
         return {}
 
+    @staticmethod
+    def _extract_pii(msg: dict[str, Any]) -> str:
+        for alt in msg.get("alternative-id") or []:
+            if re.match(r"^S[0-9A-Z]{10,}$", str(alt)):
+                return str(alt).upper()
+        for lk in msg.get("link") or []:
+            m = re.search(r"pii/(S[0-9A-Z]{10,})", str(lk.get("URL", "")), re.I)
+            if m:
+                return m.group(1).upper()
+        return ""
+
     def resolve_pii(self, doi: str) -> str:
         url = f"{self.BASE_URL}/{urllib.parse.quote(doi, safe='')}"
         try:
             msg = self._get_json(url).get("message", {})
-            for alt in msg.get("alternative-id") or []:
-                if re.match(r"^S[0-9A-Z]{10,}$", str(alt)):
-                    return str(alt).upper()
-            for lk in msg.get("link") or []:
-                m = re.search(r"pii/(S[0-9A-Z]{10,})", str(lk.get("URL", "")), re.I)
-                if m:
-                    return m.group(1).upper()
+            pii = self._extract_pii(msg)
+            if pii:
+                return pii
         except RateLimitError:
             raise
         except RuntimeError as e:
@@ -452,6 +463,34 @@ class CrossrefPIIClient:
             pass
         return ""
 
+    def resolve_piis_batch(self, dois: list[str], batch_size: int = 40) -> dict[str, str]:
+        """Resolve multiple Elsevier DOIs via Crossref filter queries (polite 0.45s gap)."""
+        resolved: dict[str, str] = {}
+        clean_dois = [d.strip() for d in dois if d and d.strip()]
+        for i in range(0, len(clean_dois), batch_size):
+            chunk = clean_dois[i : i + batch_size]
+            flt = ",".join(f"doi:{d}" for d in chunk)
+            qs = urllib.parse.urlencode({
+                "filter": flt,
+                "rows": str(len(chunk) + 10),
+                "select": "DOI,alternative-id,link",
+            })
+            url = f"{self.BASE_URL}?{qs}"
+            try:
+                data = self._get_json(url)
+                for item in data.get("message", {}).get("items", []) or []:
+                    d = str(item.get("DOI") or "").strip().lower()
+                    pii = self._extract_pii(item)
+                    if d and pii:
+                        resolved[d] = pii
+            except RateLimitError:
+                raise
+            except RuntimeError as e:
+                print(f"Crossref batch miss ({len(chunk)} DOIs): {e}", file=sys.stderr)
+            if i + batch_size < len(clean_dois):
+                time.sleep(0.45)
+        return resolved
+
 
 def cmd_resolve_pii(args: argparse.Namespace) -> None:
     papers = json.loads(Path(args.papers).read_text(encoding="utf-8"))
@@ -468,18 +507,87 @@ def cmd_resolve_pii(args: argparse.Namespace) -> None:
     client = CrossrefPIIClient(mailto=args.mailto)
     resolved_now = 0
     missing: list[int] = []
+
+    # Fast polite Crossref batch filter pass (up to 40 DOIs per call)
+    batch_size = max(1, min(int(args.batch_size), 50))
+    for i in range(0, len(targets), batch_size):
+        chunk = targets[i : i + batch_size]
+        batch_map = client.resolve_piis_batch([p["doi"] for p in chunk], batch_size=batch_size)
+        for p in chunk:
+            pii = batch_map.get(p["doi"].strip().lower(), "")
+            if pii:
+                existing[str(p["index"])] = pii
+                resolved_now += 1
+        write_json(existing, out)
+
+    # Single-DOI + doi.org redirect fallback for any remaining misses
     for p in targets:
+        if str(p["index"]) in existing:
+            continue
         pii = client.resolve_pii(p["doi"])
         if pii:
             existing[str(p["index"])] = pii
             resolved_now += 1
         else:
             missing.append(p["index"])
-        if resolved_now and resolved_now % 25 == 0:
-            write_json(existing, out)
+        write_json(existing, out)
 
     write_json(existing, out)
     print(f"Success! Elsevier PIIs saved to {out} (total={len(existing)}, newly_resolved={resolved_now}, missing={len(missing)})")
+    if missing:
+        print(f"  Missing indices: {missing[:20]}", file=sys.stderr)
+
+
+def cmd_resolve_ieee(args: argparse.Namespace) -> None:
+    """Resolve IEEE DOIs (10.1109/*) to IEEE Xplore arnumbers via doi.org redirect."""
+    papers = json.loads(Path(args.papers).read_text(encoding="utf-8"))
+    out = Path(args.output)
+    existing: dict[str, str] = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+
+    targets = [
+        p for p in papers
+        if publisher_from_doi(p.get("doi", "")) == "ieee" and str(p["index"]) not in existing
+    ]
+    if args.limit > 0:
+        targets = targets[: args.limit]
+
+    ssl_ctx = build_ssl_context()
+    limiter = CrossProcessRateLimiter("doiorg_ieee", 5.0)
+    headers = {"User-Agent": "CampusPaperDownloader/1.3"}
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl_ctx))
+    resolved_now = 0
+    missing: list[int] = []
+
+    for p in targets:
+        arn = ""
+        for attempt in range(3):
+            limiter.wait()
+            req = urllib.request.Request(f"https://doi.org/{p['doi']}", headers=headers)
+            try:
+                opener.open(req, timeout=15)
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location", "") if e.headers else ""
+                m = re.search(r"/document/(\d+)", loc)
+                if m:
+                    arn = m.group(1)
+                    break
+            except Exception:
+                time.sleep(0.5 * (attempt + 1))
+        if arn:
+            existing[str(p["index"])] = arn
+            resolved_now += 1
+        else:
+            missing.append(p["index"])
+        if resolved_now and resolved_now % 20 == 0:
+            write_json(existing, out)
+
+    write_json(existing, out)
+    print(f"Success! IEEE arnumbers saved to {out} (total={len(existing)}, newly_resolved={resolved_now}, missing={len(missing)})")
     if missing:
         print(f"  Missing indices: {missing[:20]}", file=sys.stderr)
 
@@ -612,11 +720,28 @@ def cmd_serve(args: argparse.Namespace) -> None:
     papers_by_idx = {int(p["index"]): p for p in papers_list}
     pii_by_idx: dict[int, str] = {}
     idx_by_pii: dict[str, int] = {}
-    if args.piis and Path(args.piis).exists():
-        raw = json.loads(Path(args.piis).read_text(encoding="utf-8"))
-        for k, v in raw.items():
-            pii_by_idx[int(k)] = str(v).upper()
-            idx_by_pii[str(v).upper()] = int(k)
+    ieee_by_idx: dict[int, str] = {}
+
+    def load_piis() -> int:
+        pii_by_idx.clear()
+        idx_by_pii.clear()
+        if args.piis and Path(args.piis).exists():
+            raw = json.loads(Path(args.piis).read_text(encoding="utf-8"))
+            for k, v in raw.items():
+                pii_by_idx[int(k)] = str(v).upper()
+                idx_by_pii[str(v).upper()] = int(k)
+        return len(pii_by_idx)
+
+    def load_ieee() -> int:
+        ieee_by_idx.clear()
+        if getattr(args, "ieee_map", "") and Path(args.ieee_map).exists():
+            raw = json.loads(Path(args.ieee_map).read_text(encoding="utf-8"))
+            for k, v in raw.items():
+                ieee_by_idx[int(k)] = str(v)
+        return len(ieee_by_idx)
+
+    load_piis()
+    load_ieee()
 
     class ReceiverHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: Any) -> None:
@@ -645,13 +770,30 @@ def cmd_serve(args: argparse.Namespace) -> None:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path == "/ping":
-                self._send_json(200, {"ok": True, "papers": len(papers_by_idx), "piis": len(pii_by_idx)})
+                self._send_json(200, {
+                    "ok": True,
+                    "papers": len(papers_by_idx),
+                    "piis": len(pii_by_idx),
+                    "ieee_arnumbers": len(ieee_by_idx),
+                })
+                return
+            if parsed.path == "/reload_piis":
+                cnt = load_piis()
+                ieee_cnt = load_ieee()
+                self._send_json(200, {"ok": True, "piis": cnt, "ieee_arnumbers": ieee_cnt})
+                return
+            if parsed.path == "/shutdown":
+                self._send_json(200, {"ok": True, "msg": "shutting_down"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             if parsed.path in ("/queue", "/elsevier_queue"):
                 pub_filter = "elsevier" if parsed.path == "/elsevier_queue" else (qs.get("publisher", ["all"])[0]).lower()
+                part_filter = qs.get("part", [""])[0].strip()
                 queue = []
                 for idx in sorted(papers_by_idx):
                     p = papers_by_idx[idx]
+                    if part_filter and str(p.get("part", "")) != part_filter:
+                        continue
                     pub = publisher_from_doi(p.get("doi", ""))
                     if pub_filter != "all" and pub != pub_filter:
                         continue
@@ -664,6 +806,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         "index": idx,
                         "doi": p.get("doi", ""),
                         "pii": pii_by_idx.get(idx, ""),
+                        "arnumber": ieee_by_idx.get(idx, ""),
                         "title": p.get("title", ""),
                         "folder": p["folder"],
                         "publisher": pub,
@@ -1033,15 +1176,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_parse.add_argument("--workspace", required=True, help="Target download root directory")
     p_parse.add_argument("--output", required=True, help="Output papers.json path")
 
-    p_pii = sub.add_parser("resolve-pii", help="Resolve Elsevier DOIs to PIIs via Crossref polite API")
+    p_pii = sub.add_parser("resolve-pii", help="Resolve Elsevier DOIs to PIIs via Crossref batch polite API")
     p_pii.add_argument("--papers", required=True, help="Path to papers.json")
     p_pii.add_argument("--output", required=True, help="Output elsevier_piis.json path")
     p_pii.add_argument("--limit", type=int, required=True, help="Max DOIs to resolve (0 = all remaining)")
+    p_pii.add_argument("--batch-size", type=int, default=40, help="DOIs per Crossref batch filter call (default: 40)")
     p_pii.add_argument("--mailto", default="campus-paper-downloader@example.org", help="Polite pool contact email")
+
+    p_ieee = sub.add_parser("resolve-ieee", help="Resolve IEEE DOIs (10.1109/*) to IEEE Xplore arnumbers")
+    p_ieee.add_argument("--papers", required=True, help="Path to papers.json")
+    p_ieee.add_argument("--output", required=True, help="Output ieee_arnumbers.json path")
+    p_ieee.add_argument("--limit", type=int, required=True, help="Max DOIs to resolve (0 = all remaining)")
 
     p_srv = sub.add_parser("serve", help="Start localhost-only strict PDF/ZIP verification receiver")
     p_srv.add_argument("--papers", required=True, help="Path to papers.json")
     p_srv.add_argument("--piis", default="", help="Optional path to elsevier_piis.json")
+    p_srv.add_argument("--ieee-map", default="", help="Optional path to ieee_arnumbers.json")
     p_srv.add_argument("--workspace", required=True, help="Target download root directory")
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=18999, help="Listen port (default: 18999)")
@@ -1074,6 +1224,7 @@ def main() -> None:
         "diagnose": cmd_diagnose,
         "parse": cmd_parse,
         "resolve-pii": cmd_resolve_pii,
+        "resolve-ieee": cmd_resolve_ieee,
         "serve": cmd_serve,
         "audit": cmd_audit,
         "report": cmd_report,

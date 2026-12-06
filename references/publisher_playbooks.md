@@ -1,82 +1,103 @@
-# Publisher Playbooks (Verified Campus Network Channels)
+# Publisher Playbooks & Verified Campus Rate-Limit Quotas
 
 All snippets below are meant to be run **same-origin** inside an already-verified
 background Chrome tab (via `chrome-devtools` MCP `evaluate_script`, or manually
 in Chrome DevTools Console `F12 -> Console`) while `campus_dl.py serve` is
 listening on `http://127.0.0.1:18999`.
 
-> **Compliance reminder**: Never solve, click through, wait out, or bypass any
-> CAPTCHA, Cloudflare Turnstile, or Proof-of-Work gate (`craft/challenge/pdf`,
-> Anubis PoW, etc.). If any response indicates a human verification challenge,
-> stop immediately and ask the user to handle it directly in Chrome.
+> **Compliance reminder**: Never solve, click through, wait out, compute, or bypass any
+> CAPTCHA, Cloudflare Turnstile, F5 anti-bot script, or Proof-of-Work gate
+> (`craft/challenge/pdf`, Anubis PoW, etc.). If any response indicates a human
+> verification challenge, stop immediately and ask the user to handle it directly
+> in Chrome.
+
+---
+
+## Verified Publisher Quota Summary
+
+| Publisher / Prefix | Verified Channel | Safe Concurrency & Pacing | Observed Hard/Soft Quotas & Reset Behavior |
+|---|---|---|---|
+| **Taylor & Francis** (`10.1080/*`) | `GET /doi/pdf/{doi}?download=true` | 1–2 concurrent workers, `0.8s–0.9s` gap | Very generous (400+ articles smoothly); occasional Cloudflare cookie refresh after ~350–380 hits (`403`/HTML challenge -> ask user to re-verify once) |
+| **Elsevier ScienceDirect** (`10.1016/*`) | `GET /journal/issue/pdf-token` + `POST /sdfe/pdf/download` (`>= 2` PIIs) | **25 PIIs/ZIP**, `6.5s–8.0s` gap (175–200 articles/window) | **3-tier limit**: (1) `<= 25` PIIs/ZIP; (2) burst >~225 PDFs in <10 min triggers Cloudflare `403 CPE00001` (~18 min cooldown); (3) **daily IP quota** (official docs: ~250/day on issue pages, ~100/day on search; heavy runs >~500/day return **`HTTP 204 No Content` / 0-byte** from `/sdfe/pdf/download` while `/pdf-token` still returns `200`). Resets on **UTC (`GMT+0`)** / rolling 24h window — STOP immediately on `204/0-byte`! |
+| **Springer Nature** (`10.1007/*`) | `GET /content/pdf/{doi}.pdf` | 2 concurrent workers, `0.5s` gap | No challenge observed across 53/53 articles; clean direct PDF stream |
+| **Wiley Online Library** (`10.1002/*`) | `GET /doi/pdfdirect/{doi}?download=true` | Serial, `0.9s–1.0s` gap | Initial Cloudflare check in tab, then 30/30 clean PDF downloads |
+| **IEEE Xplore** (`10.1109/*`) | **2-step**: `GET /stamp/stamp.jsp?tp=&arnumber={arn}` -> parse `<iframe src>` -> fetch PDF | Serial, `3.0s–3.5s` gap, **max 10 articles/window** | **Strict window quota (~10 articles per 15–18 min)**. Article #11 redirects to `/document/{arn}/?denied=` (`no_iframe`); skipping `stamp.jsp` (bare `&ref=`) quickly hits `<APM_DO_NOT_TOUCH>` challenge. Cooling ~18 min between batches cleanly completes 56/56 |
+| **SAGE China Mirror** (`sage.cnpereading.com`, e.g. *POM*) | Click `PDF` button or capture `GET /website/journal/download?articleId={id}` | Serial, `1.0s` gap | `/doi/pdf/{doi}` returns a ~230KB HTML SPA shell; real PDF comes from `/website/journal/download?articleId=...` |
+| **INFORMS** (`10.1287/*`) | `GET /doi/pdf/{doi}?download=true` | Test **1** article first | Many institutions do not subscribe directly (`403`). Check library catalog / OpenAlex OA once; otherwise mark unavailable |
 
 ---
 
 ## 1. Taylor & Francis (`10.1080/*`: IJPR, IISE, etc.)
 
 - **Verified tab origin**: Any article page on `https://www.tandfonline.com/...`
-  after the user passes any first-time Cloudflare check in Chrome.
+  after passing any first-time Cloudflare check in Chrome.
 - **Endpoint**: `GET https://www.tandfonline.com/doi/pdf/{doi}?download=true`
 - **Observed behavior**: Returns genuine `application/pdf` (`%PDF-`) directly
-  with institutional access; 40+ articles succeed cleanly in one pass with 0.7s
-  serial spacing.
+  with institutional access; 2 gentle workers at `0.8s` delay reliably fetch
+  hundreds of articles. Stop immediately if any Cloudflare/403/429 appears.
 
 ```javascript
 async () => {
   const queue = await (await fetch('http://127.0.0.1:18999/queue?publisher=tf')).json();
   const saved = [], failed = [];
-  let blocked = false;
-  for (const item of queue) {
-    try {
-      const r = await fetch('https://www.tandfonline.com/doi/pdf/' + item.doi + '?download=true', {credentials: 'include'});
-      if (!r.ok) {
-        const txt = await r.text();
-        if (/cloudflare|just a moment|安全验证|turnstile|captcha/i.test(txt)) {
-          failed.push({index: item.index, doi: item.doi, reason: 'challenge_stop_' + r.status});
-          blocked = true;
-          break;
-        }
-        failed.push({index: item.index, doi: item.doi, reason: 'http_' + r.status});
-      } else {
-        const buf = await r.arrayBuffer();
-        const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 16)));
-        if (!head.startsWith('%PDF-')) {
-          const sample = new TextDecoder('utf-8').decode(new Uint8Array(buf.slice(0, 2000)));
-          if (/cloudflare|just a moment|安全验证|turnstile|captcha/i.test(sample)) {
-            failed.push({index: item.index, doi: item.doi, reason: 'challenge_html_stop'});
+  let blocked = false, cursor = 0;
+
+  async function worker() {
+    while (!blocked) {
+      const idx = cursor++;
+      if (idx >= queue.length) break;
+      const item = queue[idx];
+      try {
+        const r = await fetch('https://www.tandfonline.com/doi/pdf/' + item.doi + '?download=true', {credentials: 'include'});
+        if (!r.ok) {
+          const txt = await r.text();
+          if (r.status === 429 || r.status === 403 || /cloudflare|just a moment|安全验证|turnstile|captcha/i.test(txt)) {
+            failed.push({index: item.index, doi: item.doi, reason: 'challenge_or_limit_' + r.status});
             blocked = true;
             break;
           }
-          failed.push({index: item.index, doi: item.doi, reason: 'non_pdf_no_access'});
+          failed.push({index: item.index, doi: item.doi, reason: 'http_' + r.status});
         } else {
-          const p = await fetch('http://127.0.0.1:18999/save?index=' + item.index, {method: 'POST', body: buf});
-          const j = await p.json();
-          if (j.ok) saved.push({index: item.index, pages: j.pages, size_kb: j.size_kb});
-          else failed.push({index: item.index, doi: item.doi, reason: j.msg});
+          const buf = await r.arrayBuffer();
+          const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 16)));
+          if (!head.startsWith('%PDF-')) {
+            const sample = new TextDecoder('utf-8').decode(new Uint8Array(buf.slice(0, 2000)));
+            if (/cloudflare|just a moment|安全验证|turnstile|captcha|not been recognised/i.test(sample)) {
+              failed.push({index: item.index, doi: item.doi, reason: 'challenge_or_ip_stop'});
+              blocked = true;
+              break;
+            }
+            failed.push({index: item.index, doi: item.doi, reason: 'non_pdf_no_access'});
+          } else {
+            const p = await fetch('http://127.0.0.1:18999/save?index=' + item.index, {method: 'POST', body: buf});
+            const j = await p.json();
+            if (j.ok) saved.push({index: item.index, pages: j.pages, size_kb: j.size_kb});
+            else failed.push({index: item.index, doi: item.doi, reason: j.msg});
+          }
         }
+      } catch (e) {
+        failed.push({index: item.index, doi: item.doi, reason: 'err:' + String(e)});
       }
-    } catch (e) {
-      failed.push({index: item.index, doi: item.doi, reason: 'err:' + String(e)});
+      await new Promise(res => setTimeout(res, 800));
     }
-    await new Promise(res => setTimeout(res, 700));
   }
+
+  await Promise.all([worker(), worker()]);
   return {total: queue.length, savedCount: saved.length, failedCount: failed.length, blocked, failed};
 }
 ```
 
 ---
 
-## 2. Elsevier ScienceDirect (`10.1016/*`: EJOR, IJPE, COR, C&IE, etc.)
+## 2. Elsevier ScienceDirect (`10.1016/*`: EJOR, IJPE, COR, C&IE, OMEGA, etc.)
 
 - **Verified tab origin**: Any journal issue page on
   `https://www.sciencedirect.com/journal/.../vol/.../issue/...` (confirm page
-  shows your university's institutional banner) after passing any initial
-  Cloudflare check in Chrome.
+  shows your university's institutional banner).
 - **Why NOT `/pdfft` or `/search/api`?**
   - Single-article `/pdfft` and `/pdf` are gated by Elsevier's `craft/challenge/pdf`
     client-side PoW (`forge.min.js`) — NEVER automate or bypass it.
-  - `/search/api` caps `title=` around ~150 chars and quickly applies a 429
-    cooldown on errors.
+  - `/search/api` caps `title=` around ~150 chars and quickly applies a 429 cooldown.
 - **Official Bulk ZIP Endpoints**:
   1. `GET https://www.sciencedirect.com/journal/issue/pdf-token?pii=["PII1","PII2",...]`
      -> returns `{"token": "..."}`
@@ -84,32 +105,33 @@ async () => {
      (`Content-Type: application/x-www-form-urlencoded`, `Accept: application/octet-stream`,
      body: `token=<token>&pii=<PII1>&pii=<PII2>...`)
      -> returns official `.zip` archive of genuine publisher PDFs.
-- **Important Rules & Quotas**:
+- **Important Rules & 3-Tier Quotas**:
   - Requires **at least 2 PIIs** per request (sending 1 PII returns HTTP 403).
-    If only 1 paper remains, pair it with 1 already-downloaded valid PII from
-    `elsevier_piis.json` and pass only the needed `index` in `?indices=...` so
-    `campus_dl.py serve` saves only the missing paper.
-  - **Rate limit & optimal pacing**: Firing rapid small batches (e.g., 10 PIIs
-    every 1.5s) triggers 429 after ~6 requests; using **25–28 PIIs per ZIP**
-    with a **3.5s pause** between ZIPs has been verified to download **157
-    articles (8 ZIPs) in ~2 minutes with zero 429s**. If HTTP 429 ever occurs,
-    immediately stop, read `r.headers.get('retry-after')`, and resume after
-    `retryAfter + 20` seconds.
+    If only 1 paper remains, pair it with `/helper_pii?exclude=...` and pass
+    only the needed `index` in `?indices=...`.
+  - **Optimal sustainable pacing**: **25 PIIs per ZIP** with **`6.5s–8.0s` pause**,
+    capped at **175–200 papers per window** (~15–20 min cooldown between windows).
+  - **HTTP 403 (`CPE00001`)**: Short-term burst WAF block; wait ~18 minutes.
+  - **HTTP 204 No Content (0-byte response from `/sdfe/pdf/download` while `/pdf-token` returns `200`)**:
+    Indicates the institutional IP has exhausted ScienceDirect's daily/long-window
+    ZIP quota (servers track UTC/GMT+0 day boundaries). **Stop immediately** — do
+    not retry repeatedly, or the IP risks a longer Cloudflare block. Resume after
+    UTC 00:00 (or 24h) or use the official Elsevier TDM API for corpora >250/day.
 
 ```javascript
 async () => {
-  const MAX_PER_WINDOW = 160;
+  const MAX_PER_WINDOW = 175;
   const BATCH_SIZE = 25;
+  const PAUSE_MS = 6500;
   const allQ = await (await fetch('http://127.0.0.1:18999/queue?publisher=elsevier')).json();
   const target = allQ.slice(0, MAX_PER_WINDOW);
-  let totalSaved = 0, totalRej = 0, blocked = false, retryAfter = null;
+  let totalSaved = 0, totalRej = 0, blocked = false, retryAfter = null, stopReason = null;
   const log = [];
 
   for (let i = 0; i < target.length; i += BATCH_SIZE) {
     const chunk = target.slice(i, i + BATCH_SIZE);
     let sendChunk = chunk;
     if (chunk.length === 1) {
-      // Multi-article endpoint requires >= 2 PIIs; ask local server for 1 helper PII
       const helper = await (await fetch('http://127.0.0.1:18999/helper_pii?exclude=' + chunk[0].pii)).json();
       if (helper.pii) sendChunk = [chunk[0], {index: -1, pii: helper.pii}];
       else { log.push({b: i / BATCH_SIZE + 1, step: 'need_helper_pii'}); break; }
@@ -122,8 +144,9 @@ async () => {
     if (!r1.ok) {
       retryAfter = r1.headers.get('retry-after');
       log.push({b: i / BATCH_SIZE + 1, step: 'tok_err', status: r1.status, retryAfter});
-      if (r1.status === 403 || r1.status === 429) { blocked = true; break; }
-      continue;
+      blocked = true;
+      stopReason = 'token_http_' + r1.status;
+      break;
     }
     const j1 = await r1.json();
     const params = new URLSearchParams();
@@ -138,42 +161,217 @@ async () => {
     if (!r2.ok) {
       retryAfter = r2.headers.get('retry-after');
       log.push({b: i / BATCH_SIZE + 1, step: 'dl_err', status: r2.status, retryAfter, req: sendChunk.length});
-      if (r2.status === 403 || r2.status === 429) { blocked = true; break; }
-      continue;
+      blocked = true;
+      stopReason = 'dl_http_' + r2.status;
+      break;
     }
     const buf = await r2.arrayBuffer();
+    if (r2.status === 204 || buf.byteLength === 0) {
+      log.push({b: i / BATCH_SIZE + 1, step: 'dl_empty_204', status: r2.status, zip_kb: 0});
+      blocked = true;
+      stopReason = 'dl_empty_zip_quota_stop';
+      break;
+    }
     const wantedIndices = chunk.map(x => x.index).join(',');
     const rec = await (await fetch('http://127.0.0.1:18999/save_zip?indices=' + wantedIndices, {method: 'POST', body: buf})).json();
     totalSaved += (rec.saved_count || 0);
     totalRej += (rec.rejected_count || 0);
     log.push({b: i / BATCH_SIZE + 1, req: chunk.length, saved: rec.saved_count, rej: rec.rejected_count, zip_kb: rec.zip_kb, rejected: rec.rejected || []});
-    if (i + BATCH_SIZE < target.length) await new Promise(res => setTimeout(res, 3500));
+    if (i + BATCH_SIZE < target.length) await new Promise(res => setTimeout(res, PAUSE_MS));
   }
-  return {remainingBefore: allQ.length, attempted: target.length, totalSaved, totalRej, blocked, retryAfter, log};
+  return {remainingBefore: allQ.length, attempted: target.length, totalSaved, totalRej, blocked, stopReason, retryAfter, log};
 }
 ```
 
 ---
 
-## 3. INFORMS (`10.1287/*`: IJOC, Management Science, Operations Research)
+## 3. Springer Nature (`10.1007/*`: Annals of Operations Research, Journal of Scheduling, etc.)
 
-- **Endpoint (when subscribed)**: `GET https://pubsonline.informs.org/doi/pdf/{doi}?download=true`
-- **Subscription check first**: Many Chinese universities do not subscribe to
-  INFORMS directly (or only via aggregators like ProQuest/EBSCO). Test **1**
-  article first: if the article page shows only Abstract + Sign In / Subscribe
-  and `/doi/pdf/` returns HTTP 403, do NOT loop all DOIs. Check your university
-  library database catalog; if unsubscribed, check `openalex` / author homepages
-  for legitimate preprints or mark as unavailable ("无法下载").
+- **Verified tab origin**: Any article page on `https://link.springer.com/...`
+- **Endpoint**: `GET https://link.springer.com/content/pdf/{doi}.pdf`
+- **Observed behavior**: Direct PDF stream with institutional IP, zero challenge
+  or throttling across 53/53 articles using 2 workers and `0.5s` spacing.
+
+```javascript
+async () => {
+  const queue = await (await fetch('http://127.0.0.1:18999/queue?publisher=springer')).json();
+  const saved = [], failed = [];
+  let blocked = false, cursor = 0;
+
+  async function worker() {
+    while (!blocked) {
+      const i = cursor++;
+      if (i >= queue.length) break;
+      const item = queue[i];
+      try {
+        const r = await fetch('https://link.springer.com/content/pdf/' + item.doi + '.pdf', {credentials: 'include'});
+        if (!r.ok) {
+          failed.push({index: item.index, doi: item.doi, reason: 'http_' + r.status});
+          if (r.status === 429 || r.status === 403) { blocked = true; break; }
+        } else {
+          const buf = await r.arrayBuffer();
+          const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 16)));
+          if (!head.startsWith('%PDF-')) {
+            failed.push({index: item.index, doi: item.doi, reason: 'non_pdf_size_' + buf.byteLength});
+          } else {
+            const p = await fetch('http://127.0.0.1:18999/save?index=' + item.index, {method: 'POST', body: buf});
+            const j = await p.json();
+            if (j.ok) saved.push({index: item.index, pages: j.pages});
+            else failed.push({index: item.index, doi: item.doi, reason: j.msg});
+          }
+        }
+      } catch (e) {
+        failed.push({index: item.index, doi: item.doi, reason: 'err:' + String(e)});
+      }
+      await new Promise(res => setTimeout(res, 500));
+    }
+  }
+
+  await Promise.all([worker(), worker()]);
+  return {total: queue.length, savedCount: saved.length, failedCount: failed.length, blocked, failed};
+}
+```
 
 ---
 
-## 4. Extending to Other Subscribed Publishers
+## 4. Wiley Online Library (`10.1002/*`: Naval Research Logistics, etc.)
 
-Before adding another publisher (Springer Nature `10.1007/*`, IEEE `10.1109/*`,
-Wiley `10.1002/*`, SAGE, etc.), always:
+- **Verified tab origin**: Any article page on `https://onlinelibrary.wiley.com/...`
+  after passing any initial Cloudflare check in Chrome.
+- **Endpoint**: `GET https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true`
+- **Observed behavior**: Returns `%PDF-` directly with `0.9s–1.0s` serial pacing
+  (verified 30/30 cleanly).
+
+```javascript
+async () => {
+  const queue = await (await fetch('http://127.0.0.1:18999/queue?publisher=wiley')).json();
+  const saved = [], failed = [];
+  let blocked = false;
+  for (const item of queue) {
+    try {
+      const r = await fetch('https://onlinelibrary.wiley.com/doi/pdfdirect/' + item.doi + '?download=true', {credentials: 'include'});
+      if (!r.ok) {
+        const txt = await r.text();
+        if (r.status === 403 || r.status === 429 || /cloudflare|just a moment|turnstile|captcha/i.test(txt)) {
+          failed.push({index: item.index, doi: item.doi, reason: 'challenge_or_block_' + r.status});
+          blocked = true;
+          break;
+        }
+        failed.push({index: item.index, doi: item.doi, reason: 'http_' + r.status});
+      } else {
+        const buf = await r.arrayBuffer();
+        const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 16)));
+        if (!head.startsWith('%PDF-')) {
+          failed.push({index: item.index, doi: item.doi, reason: 'non_pdf_head_' + head.slice(0, 12)});
+          blocked = true;
+          break;
+        }
+        const p = await fetch('http://127.0.0.1:18999/save?index=' + item.index, {method: 'POST', body: buf});
+        const j = await p.json();
+        if (j.ok) saved.push({index: item.index, pages: j.pages});
+        else failed.push({index: item.index, doi: item.doi, reason: j.msg});
+      }
+    } catch (e) {
+      failed.push({index: item.index, doi: item.doi, reason: 'err:' + String(e)});
+    }
+    await new Promise(res => setTimeout(res, 1000));
+  }
+  return {total: queue.length, savedCount: saved.length, failedCount: failed.length, blocked, failed};
+}
+```
+
+---
+
+## 5. IEEE Xplore (`10.1109/*`: TASE, etc.)
+
+- **Prerequisite**: Run `campus_dl.py resolve-ieee --papers ... --output ieee_arnumbers.json --limit 0`
+  and pass `--ieee-map ieee_arnumbers.json` to `campus_dl.py serve` so each
+  `/queue?publisher=ieee` item carries `arnumber`.
+- **Verified tab origin**: Any document page on `https://ieeexplore.ieee.org/document/{arn}`
+  showing your university's institutional banner.
+- **Two-step endpoint (CRITICAL)**:
+  1. `GET https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber={arn}` -> parse `<iframe src="...">` (which includes a signed `&ref=` token).
+  2. `GET` that exact iframe PDF URL.
+  *(Do NOT call `/stampPDF/getPDF.jsp?...&ref=` directly with empty `ref=` — IEEE quickly returns `<APM_DO_NOT_TOUCH>` F5 bot challenge HTML.)*
+- **Strict Window Quota**: IEEE allows **~10 PDFs per 15–18 minute window**. On item #11,
+  `stamp.jsp` redirects to `/document/{arn}/?denied=` (no `<iframe>`). Stop immediately,
+  schedule an **18-minute cooldown timer**, and resume cleanly (56/56 verified across 5–6 windows).
+
+```javascript
+async () => {
+  const MAX_PER_WINDOW = 10;
+  const allQ = await (await fetch('http://127.0.0.1:18999/queue?publisher=ieee')).json();
+  const queue = allQ.slice(0, MAX_PER_WINDOW);
+  const saved = [], failed = [];
+  let blocked = false;
+  for (const item of queue) {
+    const arn = item.arnumber;
+    if (!arn) { failed.push({index: item.index, reason: 'missing_arnumber'}); continue; }
+    try {
+      const r1 = await fetch('https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=' + arn, {credentials: 'include'});
+      const html = await r1.text();
+      const m = html.match(/iframe[^>]+src="([^"]+)"/i);
+      if (!m) {
+        failed.push({index: item.index, arn, reason: 'no_iframe_or_denied_' + r1.status, url: r1.url});
+        blocked = true;
+        break;
+      }
+      const pdfUrl = m[1].startsWith('http') ? m[1] : ('https://ieeexplore.ieee.org' + m[1]);
+      const r2 = await fetch(pdfUrl, {credentials: 'include'});
+      if (!r2.ok) {
+        failed.push({index: item.index, arn, reason: 'pdf_http_' + r2.status});
+        blocked = true;
+        break;
+      }
+      const buf = await r2.arrayBuffer();
+      const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 16)));
+      if (!head.startsWith('%PDF-')) {
+        failed.push({index: item.index, arn, reason: 'non_pdf_size_' + buf.byteLength});
+        blocked = true;
+        break;
+      }
+      const p = await fetch('http://127.0.0.1:18999/save?index=' + item.index, {method: 'POST', body: buf});
+      const j = await p.json();
+      if (j.ok) saved.push({index: item.index, pages: j.pages});
+      else failed.push({index: item.index, arn, reason: j.msg});
+    } catch (e) {
+      failed.push({index: item.index, arn, reason: 'err:' + String(e)});
+    }
+    await new Promise(res => setTimeout(res, 3500));
+  }
+  return {remainingBefore: allQ.length, attempted: queue.length, savedCount: saved.length, failedCount: failed.length, blocked, failed};
+}
+```
+
+---
+
+## 6. SAGE China Mirror (`sage.cnpereading.com`, e.g., *Production and Operations Management*)
+
+- Older `10.1111/j.1937-5956.*` POM DOIs redirect in China campus networks to
+  `https://sage.cnpereading.com/doi/{doi}`.
+- Note that `/doi/pdf/{doi}` returns a ~230KB Next.js HTML wrapper rather than raw PDF bytes.
+- **Actual PDF endpoint**: Clicking the `PDF` action button triggers
+  `GET https://sage.cnpereading.com/website/journal/download?articleId={articleId}`,
+  which returns genuine `application/pdf` (`%PDF-`).
+
+---
+
+## 7. INFORMS (`10.1287/*`: IJOC, Management Science, Operations Research)
+
+- **Endpoint (when subscribed)**: `GET https://pubsonline.informs.org/doi/pdf/{doi}?download=true`
+- **Subscription check first**: Many universities do not subscribe to INFORMS
+  directly (or only via aggregators like ProQuest/EBSCO). Test **1** article
+  first: if `/doi/pdf/` returns HTTP 403, do NOT loop all DOIs. Optionally check
+  `openalex` for open author manuscripts, or annotate cleanly as unavailable.
+
+---
+
+## 8. Extending to Other Subscribed Publishers
+
+Before adding another publisher:
 1. Open **1** sample DOI in a background Chrome tab under campus direct routing.
-2. Confirm the university institutional banner is visible and check what PDF URL
-   a single `fetch()` returns (`%PDF-` vs HTML challenge).
-3. Never automate any PoW/CAPTCHA gate; pace requests gently (`>= 0.7s–2s`) and
+2. Confirm the university institutional banner is visible and test what a single
+   `fetch()` returns (`%PDF-` vs HTML wrapper/challenge).
+3. Never automate any PoW/CAPTCHA gate; pace requests gently (`>= 0.7s–3.5s`) and
    route every downloaded PDF through `http://127.0.0.1:18999/save?index=<idx>`
    for mandatory 3-page content verification.

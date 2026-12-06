@@ -49,10 +49,10 @@ Clash Verge / Mihomo**) is active:
 
 1. Domestic university domains (`*.edu.cn`) match `geosite:cn` -> go **DIRECT**
    to campus network, so the university library thinks you are on campus and
-   redirects you directly to `www.sciencedirect.com` / `www.tandfonline.com`.
+   redirects you directly to publisher sites.
 2. International publisher domains (`sciencedirect.com`, `tandfonline.com`,
-   `informs.org`) do NOT match `geosite:cn` -> get routed through your **overseas
-   proxy IP** (e.g., US/JP/SG datacenter IP).
+   `springer.com`, `ieee.org`, `wiley.com`, etc.) do NOT match `geosite:cn` ->
+   get routed through your **overseas proxy IP** (e.g., US/JP/SG datacenter IP).
 3. As a result, publishers **cannot recognize your university's campus IP** AND
    immediately trigger strict datacenter CAPTCHAs.
 
@@ -73,10 +73,15 @@ tandfonline.com
 taylorfrancis.com
 informs.org
 doi.org
+springer.com
+springernature.com
+ieee.org
+wiley.com
+sagepub.com
+cnpereading.com
 ```
-*(Optional if your university subscribes to these too: `springer.com`,
-`link.springer.com`, `ieeexplore.ieee.org`, `onlinelibrary.wiley.com`,
-`proquest.com`, `ebscohost.com`, plus your own university domain `*.edu.cn`.)*
+*(Optional if your university subscribes to these too: `proquest.com`,
+`ebscohost.com`, plus your own university domain `*.edu.cn`.)*
 
 ---
 
@@ -98,6 +103,12 @@ doi.org
      domain:taylorfrancis.com
      domain:informs.org
      domain:doi.org
+     domain:springer.com
+     domain:springernature.com
+     domain:ieee.org
+     domain:wiley.com
+     domain:sagepub.com
+     domain:cnpereading.com
      ```
 4. Move this rule **above** default proxy rules (do NOT modify `geosite:google`
    or your proxy nodes), click **确定 (OK)**, and reload core (`重启服务`).
@@ -108,7 +119,7 @@ doi.org
    `binConfigs/config.json.academic-YYYYMMDD.bak`) before editing.
 3. Stop `v2rayN` + `sing-box`, insert ONLY the `campus-academic-direct` rule
    into the Whitelist `RoutingItem`, then relaunch `v2rayN` and verify
-   `binConfigs/config.json` contains `sciencedirect.com` under `direct`.
+   `binConfigs/config.json` contains the publisher domains under `direct`.
 
 ---
 
@@ -126,15 +137,21 @@ prepend-rules:
   - DOMAIN-SUFFIX,taylorfrancis.com,DIRECT
   - DOMAIN-SUFFIX,informs.org,DIRECT
   - DOMAIN-SUFFIX,doi.org,DIRECT
+  - DOMAIN-SUFFIX,springer.com,DIRECT
+  - DOMAIN-SUFFIX,springernature.com,DIRECT
+  - DOMAIN-SUFFIX,ieee.org,DIRECT
+  - DOMAIN-SUFFIX,wiley.com,DIRECT
+  - DOMAIN-SUFFIX,sagepub.com,DIRECT
+  - DOMAIN-SUFFIX,cnpereading.com,DIRECT
 ```
 
 ---
 
 ## Verification Checklist
 
-1. Open an article page on ScienceDirect in Chrome -> confirm the top header
-   shows your **University Name** (institutional access banner) and a **View PDF**
-   button, and does NOT show a foreign datacenter IP.
+1. Open an article page on ScienceDirect / IEEE / Springer in Chrome -> confirm
+   the top header shows your **University Name** (institutional access banner)
+   and a **PDF** button, and does NOT show a foreign datacenter IP.
 2. Confirm your AI chat / Google services still work normally.
 3. If a publisher displays a first-time human verification prompt in Chrome,
    complete it manually once in Chrome; subsequent background requests in that

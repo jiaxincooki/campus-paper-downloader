@@ -4,13 +4,14 @@ description: >-
   Batch-download authentic academic PDFs on a campus network from task lists
   (.docx, .csv, .xlsx, or DOI lists) using the user's real Chrome session via
   Chrome DevTools MCP, publisher bulk/direct endpoints (Elsevier ScienceDirect
-  official pdf-token + sdfe/pdf/download ZIP, Taylor & Francis /doi/pdf/),
-  strict local first-3-page content verification (pypdf title + ASCII-folded
-  author check), and polite Retry-After rate-limit scheduling. Includes
-  preflight campus IP and proxy split-routing checks (v2rayN/Clash DIRECT
-  rules). Use whenever the user asks to bulk-download papers from a checklist,
-  DOI list, or Word/Excel task file under campus network or university library
-  access.
+  official pdf-token + sdfe/pdf/download ZIP, Taylor & Francis /doi/pdf/,
+  Springer Nature /content/pdf/, Wiley /doi/pdfdirect/, IEEE Xplore two-step
+  stamp.jsp + iframe, SAGE China mirror), strict local first-3-page content
+  verification (pypdf title + ASCII-folded author check), and polite
+  rate-limit/quota scheduling. Includes preflight campus IP, DNS/QUIC, and
+  proxy split-routing checks (v2rayN/Clash DIRECT rules). Use whenever the user
+  asks to bulk-download papers from a checklist, DOI list, or Word/Excel task
+  file under campus network or university library access.
 ---
 
 # Campus Paper Downloader
@@ -24,21 +25,34 @@ while strictly verifying every downloaded file's first 3 pages before saving.
 This skill replaces slow, error-prone manual clicking or noisy open-web scraping
 with a clean campus-network pipeline:
 
-1. **Git backup + clean workspace layout** — never touch the original task file;
-   place PDFs strictly in their target journal folders and put reports in
-   `download_reports/`.
+1. **Git backup + isolated task directories** — never touch the original task
+   file and **never mix separate task lists into one folder**; initialize Git
+   checkpoints per task workspace, place PDFs strictly in their target journal
+   folders, and put reports in `download_reports/`.
 2. **Preflight campus IP & proxy split-routing check** — detect whether outbound
    traffic to publishers is hijacked by a personal proxy/TUN (e.g., v2rayN or
    Clash) and guide adding publisher-only `DIRECT` rules (after user consent and
    config backup) without interrupting Google/AI proxy traffic.
 3. **Publisher native channels in background Chrome tabs** — use `chrome-devtools`
    MCP inside the user's authenticated Chrome session (`background: true` tabs so
-   the user's active tab is never interrupted):
-   - **Taylor & Francis (`10.1080/*`)**: polite serial `fetch('/doi/pdf/{doi}?download=true')`.
-   - **Elsevier ScienceDirect (`10.1016/*`)**: Crossref PII resolution + official
-     multi-article ZIP endpoints (`GET /journal/issue/pdf-token` +
-     `POST /sdfe/pdf/download`) with strict hourly quota & `Retry-After` timer
-     scheduling.
+   the user's active tab is never interrupted; if any publisher presents an
+   interactive CAPTCHA/Cloudflare check, pop that tab to the foreground for the
+   user to click once):
+   - **Taylor & Francis (`10.1080/*`)**: polite `fetch('/doi/pdf/{doi}?download=true')`
+     (1–2 workers, `0.8s` spacing).
+   - **Elsevier ScienceDirect (`10.1016/*`)**: Crossref batch-filter PII resolution
+     + official multi-article ZIP endpoints (`GET /journal/issue/pdf-token` +
+     `POST /sdfe/pdf/download`) respecting 3-tier quotas (`<= 25` PIIs/ZIP,
+     `6.5s–8.0s` gap, `HTTP 403 CPE00001` cooldown, and `HTTP 204` UTC daily cap).
+   - **Springer Nature (`10.1007/*`)**: direct `GET /content/pdf/{doi}.pdf`
+     (2 workers, `0.5s` spacing).
+   - **Wiley Online Library (`10.1002/*`)**: `GET /doi/pdfdirect/{doi}?download=true`
+     (serial `0.9s–1.0s` spacing).
+   - **IEEE Xplore (`10.1109/*`)**: `resolve-ieee` arnumber lookup + two-step
+     `GET /stamp/stamp.jsp?tp=&arnumber={arn}` -> parse `<iframe src>` -> fetch PDF,
+     strictly capped at **10 articles per 15–18 minute window**.
+   - **SAGE China Mirror (`sage.cnpereading.com`, e.g. *POM*)**: resolve button-triggered
+     `GET /website/journal/download?articleId={id}` instead of HTML `/doi/pdf/`.
    - **Unsubscribed publishers (e.g., INFORMS when not held by the library)**:
      verify institutional subscription once, optionally check open author copies
      via `openalex`, otherwise annotate cleanly as unavailable.
@@ -95,14 +109,15 @@ reimplementing:
 - **NEVER** access shadow libraries or piracy sites (no Sci-Hub, LibGen,
   Anna's Archive, Z-Library, etc.).
 - **NEVER** solve, click through, wait out, compute, or bypass any CAPTCHA,
-  Cloudflare Turnstile, or Proof-of-Work gate (including ScienceDirect's
-  single-article `/pdfft` `craft/challenge/pdf` PoW and HAL Anubis PoW). When
-  a publisher presents a first-time human verification in Chrome, STOP and ask
-  the user to complete it directly in the visible Chrome tab.
+  Cloudflare Turnstile, F5 anti-bot HTML, or Proof-of-Work gate (including
+  ScienceDirect's single-article `/pdfft` `craft/challenge/pdf` PoW and HAL Anubis
+  PoW). When a publisher presents a first-time human verification in Chrome,
+  STOP and pop that tab to the foreground (`background: false`) so the user can
+  complete it directly in Chrome.
 - **NEVER** modify the user's proxy software config without explicit user
   consent and a timestamped backup first, and NEVER break Google/AI proxy rules.
 - **NEVER** delete or overwrite the user's original task `.docx`/`.csv`/`.xlsx`;
-  initialize a Git backup checkpoint in the workspace first and write annotated
+  initialize a Git backup checkpoint in each workspace first and write annotated
   outputs to `download_reports/`.
 
 ## Quick Start
@@ -121,16 +136,23 @@ uv run --with pypdf python "<SKILL_DIR>/scripts/campus_dl.py" parse `
   --workspace "<WORKSPACE>" `
   --output "<SCRATCH>/papers.json"
 
-# 2. Resolve Elsevier PIIs via Crossref polite pool (required --limit; 0 = all)
-uv run --with httpx --with certifi python "<SKILL_DIR>/scripts/campus_dl.py" resolve-pii `
+# 2a. Resolve Elsevier PIIs via Crossref polite batch filter (40 DOIs/call; --limit 0 = all)
+uv run --with certifi python "<SKILL_DIR>/scripts/campus_dl.py" resolve-pii `
   --papers "<SCRATCH>/papers.json" `
   --output "<SCRATCH>/elsevier_piis.json" `
+  --limit 0
+
+# 2b. Resolve IEEE arnumbers if 10.1109/* DOIs exist (--limit 0 = all)
+uv run --with certifi python "<SKILL_DIR>/scripts/campus_dl.py" resolve-ieee `
+  --papers "<SCRATCH>/papers.json" `
+  --output "<SCRATCH>/ieee_arnumbers.json" `
   --limit 0
 
 # 3. Start local 127.0.0.1 strict PDF/ZIP verification receiver (daemon)
 uv run --with pypdf python -u "<SKILL_DIR>/scripts/campus_dl.py" serve `
   --papers "<SCRATCH>/papers.json" `
   --piis "<SCRATCH>/elsevier_piis.json" `
+  --ieee-map "<SCRATCH>/ieee_arnumbers.json" `
   --workspace "<WORKSPACE>" `
   --port 18999
 
@@ -155,13 +177,16 @@ uv run python "<SKILL_DIR>/scripts/campus_dl.py" annotate-docx `
 ## Workflow
 
 ### Step 1: Backup & Parse Task List
-1. Initialize Git in `<WORKSPACE>` if absent, add `*.pdf` and `*.part` to
-   `.gitignore`, and commit the original task file as a recovery checkpoint.
+1. Keep **each separate task list in its own isolated root directory** (never
+   merge multiple numbered task files into one folder). Initialize Git in each
+   `<WORKSPACE>` if absent, add `*.pdf` and `*.part` to `.gitignore`, and commit
+   the original task file as a recovery checkpoint.
 2. Run `campus_dl.py parse` to extract all entries (`index`, `title`, `authors`,
    `journal_info`, `doi`, `filename`, `folder`), verify zero duplicate/illegal
    filenames, and create the target journal folders + `download_reports/`.
 3. Group remaining DOIs by publisher prefix (`10.1016` Elsevier, `10.1080`
-   Taylor & Francis, `10.1287` INFORMS, etc.).
+   Taylor & Francis, `10.1007` Springer, `10.1002` Wiley, `10.1109` IEEE,
+   `10.1287` INFORMS, etc.).
 
 ### Step 2: Preflight Campus IP, DNS/QUIC & Proxy Split-Routing
 Read `references/proxy_routing_guide.md` and run `campus_dl.py diagnose` FIRST
@@ -174,51 +199,66 @@ on any new machine:
    shows an overseas datacenter IP instead of campus IP, explain clearly and—
    only with user consent + config backup—add publisher domains
    (`sciencedirect.com`, `elsevier.com`, `els-cdn.com`, `sciencedirectassets.com`,
-   `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `doi.org`) to `DIRECT`
-   while leaving Google/AI proxy rules untouched.
+   `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `doi.org`,
+   `springer.com`, `springernature.com`, `ieee.org`, `wiley.com`,
+   `sagepub.com`, `cnpereading.com`) to `DIRECT` while leaving Google/AI proxy
+   rules untouched.
 3. Open 1 background test tab per publisher in the user's Chrome via
    `chrome-devtools` `new_page(background=True)`. If any publisher shows a
-   first-time human verification gate in Chrome, STOP and ask the user to click
-   through those tabs directly in their visible Chrome window.
+   first-time human verification gate in Chrome, bring that tab to the foreground
+   (`background: false` or `select_page`) and ask the user to click through it.
 
-### Step 3: Resolve PIIs & Launch Local Verification Receiver
+### Step 3: Resolve IDs & Launch Local Verification Receiver
 1. If Elsevier (`10.1016/*`) papers exist, run `campus_dl.py resolve-pii`
-   (`--limit 0` for all remaining Elsevier papers).
-2. Start `campus_dl.py serve --port 18999` as a background daemon (`IsDaemon: true`).
+   (`--limit 0`, uses fast Crossref 40-DOI batch filter + `doi.org` fallback).
+2. If IEEE (`10.1109/*`) papers exist, run `campus_dl.py resolve-ieee` (`--limit 0`).
+3. Start `campus_dl.py serve --port 18999` as a background daemon (`IsDaemon: true`).
    It binds strictly to `127.0.0.1` with CORS headers for Chrome same-origin
    `fetch` handoff, validates every PDF's first 3 pages before atomic save, and
-   exposes live remaining queues at `GET /queue?publisher=elsevier|tf|all`.
+   exposes `/ping`, `/reload_piis`, `/queue`, `/helper_pii`, `/save`, `/save_zip`,
+   and `/shutdown`.
 
-### Step 4: Execute Publisher Playbooks (Silent Background Tabs)
+### Step 4: Execute Publisher Playbooks (Different Publishers in Parallel, Same Publisher Gently Paced)
 Follow `references/publisher_playbooks.md` for exact JS templates:
-- **Taylor & Francis (`10.1080/*`)**: Run the polite serial `/doi/pdf/{doi}?download=true`
-  loop in the verified `tandfonline.com` background tab (0.7s delay). Stop
-  immediately if any Cloudflare/CAPTCHA HTML or 429 occurs.
-- **Elsevier ScienceDirect (`10.1016/*`)**: Navigate the verified ScienceDirect
-  background tab to a journal issue page (e.g., `/journal/.../vol/.../issue/...`),
-  then run batches of **20–28 PIIs** (`>= 2` required) with a **3.5s pause**
-  between ZIPs via:
-  1. `GET /journal/issue/pdf-token?pii=[...]`
-  2. `POST /sdfe/pdf/download` (`application/x-www-form-urlencoded`, `token` + `pii`s)
-  3. `POST http://127.0.0.1:18999/save_zip?indices=...`
-  With 20–28 PIIs/ZIP and 3.5s pacing, 150+ PDFs routinely complete in ~2 minutes
-  with zero 429s; if HTTP 429 ever occurs, always read `Retry-After` and use
-  the `schedule` tool for polite cooldown resume.
+- **Taylor & Francis (`10.1080/*`)**: Run 1–2 polite workers against
+  `/doi/pdf/{doi}?download=true` (`0.8s` delay). Stop immediately if any
+  Cloudflare/403/429 occurs.
+- **Elsevier ScienceDirect (`10.1016/*`)**: Use `/journal/issue/pdf-token` +
+  `/sdfe/pdf/download` with **25 PIIs/ZIP** and **`6.5s–8.0s` pause**, capped
+  at **175–200 articles per window**:
+  - On `HTTP 403 (CPE00001)` or `429`: immediately stop, read `Retry-After`
+    (or schedule an **18-minute** cooldown timer).
+  - On `HTTP 204 No Content` (0-byte empty body while `/pdf-token` returns `200`):
+    institutional IP has hit ScienceDirect's daily/long-window ZIP quota
+    (servers reset on **UTC / GMT+0**). **Stop immediately** — do not keep
+    retrying until UTC 00:00 (08:00 UTC+8) or next day.
+- **Springer Nature (`10.1007/*`)**: Run 2 workers on
+  `https://link.springer.com/content/pdf/{doi}.pdf` (`0.5s` delay).
+- **Wiley (`10.1002/*`)**: Run serial `https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true`
+  (`0.9s–1.0s` delay).
+- **IEEE Xplore (`10.1109/*`)**: Run serial two-step `stamp.jsp` -> `<iframe src>`
+  -> PDF (`3.5s` delay), **max 10 articles per 15–18 min window**. Stop immediately
+  on `/?denied=` (missing iframe) and schedule an 18-minute cooldown timer.
+- **SAGE China Mirror (`sage.cnpereading.com`)**: Click/intercept the `PDF`
+  button's `GET /website/journal/download?articleId={id}` call rather than `/doi/pdf/`.
 - **Unsubscribed Publishers**: Verify on 1 article + university library catalog;
   do not retry 403 paywall pages. Optionally use `openalex` if the user wants
   open author copies.
 
 ### Step 5: Full 3-Page Audit, Reports & Delivery
 1. Run `campus_dl.py audit` across all target folders to verify every PDF on
-   disk (`flagged_issues == 0`). Inspect any flagged file's first 3 pages
-   manually and delete any mismatch (presentation slides, conference short
-   versions, wrong repository attachments, wrong papers by same author).
+   disk. Inspect any flagged file manually:
+   - Legitimate 2–3 page Research Notes / Short Communications (`too_few_pages:2|3`)
+     can be confirmed via `journal_info` page ranges (`pp. 1-3`, etc.).
+   - Missing spaces in original task-list titles (e.g. `combinatorialauctionmechanism`)
+     can be verified by checking author matches (`auth=4/4`) and page count.
+   - Delete any genuine mismatch (slides, wrong papers) and re-fetch.
 2. Run `campus_dl.py report` to write `summary.csv`, `remaining.csv`, and
    `summary.json` into `download_reports/`.
 3. If the source task was a `.docx` requesting "无法下载" annotations, run
    `campus_dl.py annotate-docx` to create a clean annotated copy in
    `download_reports/` without altering the original `.docx`.
-4. Stop the `campus_dl.py serve` daemon cleanly once finished.
+4. Stop the `campus_dl.py serve` daemon cleanly via `GET http://127.0.0.1:18999/shutdown`.
 
 ## Utility Scripts
 
@@ -231,43 +271,53 @@ stdout:
   issues in seconds.
 - `parse`: Supports `.docx` (structured tasks & free-form DOI/title lists),
   `.csv`, `.xlsx`, and `.txt` (one DOI per line).
-- `resolve-pii`: Uses polite Crossref API (`mailto:` header, monotonic
-  file-locked rate limit, 5xx exponential backoff, 429 `RateLimitError` with
-  full response body) plus `doi.org` redirect fallback.
-- `serve`: Localhost-only HTTP server with `/ping`, `/queue`, `/save`, and
-  `/save_zip`. Uses `unicodedata.normalize('NFKD')` + Polish/Nordic/German
-  ASCII folding so European author surnames match reliably.
+- `resolve-pii`: Uses Crossref batch filter (`40 DOIs/call` at `0.45s` gap) +
+  single-DOI & `doi.org` redirect fallback with atomic JSON checkpoints.
+- `resolve-ieee`: Resolves `10.1109/*` DOIs to IEEE Xplore `arnumber` IDs via
+  `doi.org` redirect headers.
+- `serve`: Localhost-only HTTP server with `/ping`, `/reload_piis`, `/queue`,
+  `/helper_pii`, `/save`, `/save_zip`, and `/shutdown`. Uses
+  `unicodedata.normalize('NFKD')` + Polish/Nordic/German ASCII folding so
+  European author surnames match reliably.
 - `audit`: Batch-checks all PDFs on disk across pages 1–3 and writes a detailed
-  JSON audit log (with first-3-page excerpts for any flagged files).
+  JSON audit log.
 - `report`: Reconciles disk files against `papers.json` and emits Excel-ready
   UTF-8-BOM CSVs.
 - `annotate-docx`: Non-destructively appends `（无法下载）` to undownloaded
   entries in a copy of the `.docx`.
 
-## Rate Limiting
+## Rate Limiting & Observed Publisher Quotas
 
-| Service / Publisher | Observed Limit | Enforced Strategy |
+| Service / Publisher | Observed Limit / Quota | Enforced Strategy & Stop Signal |
 |---|---|---|
-| Crossref API (`resolve-pii`) | Polite pool (~10–50 req/s) | Cross-process file-locked limiter at `8 req/s` (`time.monotonic()`), 5xx backoff, 429 raises `RateLimitError` |
-| Taylor & Francis (`/doi/pdf/`) | Tolerant to gentle serial downloads | `0.7s` delay between articles; immediate abort on Cloudflare/429 |
-| Elsevier ScienceDirect (`/sdfe/pdf/download`) | Burst + hourly quota on fast small batches; **20–28 PIIs/ZIP + 3.5s pacing** smoothly delivers 150+ PDFs per run; single-article `/pdfft` gated by `craft/challenge` PoW | **25–28 PIIs per ZIP**, `3.5s` gap; on HTTP 429 immediately read `Retry-After` and schedule timer; NEVER touch `/pdfft` PoW or rapid `/search/api` |
+| **Crossref API** (`resolve-pii`) | Polite pool (~10–50 req/s) | Batch filter `40 DOIs/req` (`0.45s` gap), `8 req/s` limiter, 5xx backoff, 429 raises `RateLimitError` |
+| **Elsevier ScienceDirect** (`10.1016/*`) | **25 PIIs/ZIP**; burst >~225 PDFs/<10m -> `403 CPE00001` (~18m cooldown); daily IP cap (~250/day official on issue pages, ~100/day search; >~500/day -> **`HTTP 204` 0-byte** resetting on **UTC `GMT+0`**) | **25 PIIs/ZIP**, **`6.5s–8.0s` gap**, <=175–200/window; stop at once on `403` (18m cooldown) or `204/0-byte` (wait until UTC 00:00 / next day); NEVER touch `/pdfft` PoW |
+| **Taylor & Francis** (`10.1080/*`) | Very generous (400+ articles smoothly); occasional Cloudflare cookie refresh after ~350–380 hits | 1–2 workers at `0.8s` delay; stop immediately on `403`/Cloudflare HTML and ask user to re-verify once |
+| **IEEE Xplore** (`10.1109/*`) | **~10 articles per 15–18 min window**; #11 redirects to `/?denied=`; bare `&ref=` hits `<APM_DO_NOT_TOUCH>` | Always 2-step via `stamp.jsp` -> `<iframe src>`, serial `3.5s` delay, max **10/window**, 18m cooldown via `schedule` |
+| **Springer Nature** (`10.1007/*`) | No strict throttle observed across 53/53 | 2 workers on `/content/pdf/{doi}.pdf` at `0.5s` delay |
+| **Wiley Online Library** (`10.1002/*`) | Initial Cloudflare check per session, then smooth across 30/30 | Serial `/doi/pdfdirect/{doi}?download=true` at `0.9s–1.0s` delay |
+| **SAGE China Mirror** (`sage.cnpereading.com`) | `/doi/pdf/` returns HTML shell; button triggers `articleId` endpoint | Capture `/website/journal/download?articleId=...` from article page (`1.0s` delay) |
 
 ## Common Mistakes
 
-1. **Ignoring TUN mode when bypassing proxy**: Passing `--no-proxy-server` to
-   Chrome does NOT bypass v2rayN/Clash TUN adapters; publisher domains must be
-   in the proxy software's `DIRECT` routing rules.
-2. **Spawning Chrome from a headless agent shell**: On Windows, GUI Chrome
+1. **Mixing multiple task lists into one folder**: When a user provides numbered
+   task files (Part 1, Part 2, ...), always give each task file its own root
+   directory and never consolidate PDFs across tasks.
+2. **Ignoring TUN mode when bypassing proxy**: Passing `--no-proxy-server` to
+   Chrome does NOT bypass v2rayN/Clash TUN adapters; all publisher domains must
+   be in the proxy software's `DIRECT` routing rules.
+3. **Spawning Chrome from a headless agent shell**: On Windows, GUI Chrome
    launched from a non-interactive agent shell opens on an invisible WindowStation
    so the user cannot see verification prompts. Always attach to the user's real
-   desktop Chrome via `chrome-devtools` MCP with `background: true` tabs.
-3. **Trusting HTTP 200 or filename alone**: Institutional repos and search hits
-   frequently serve cover sheets, Beamer slide decks, 6-page conference versions,
-   or wrong papers by the same author. Always enforce first-3-page title +
-   ASCII-folded author verification.
-4. **Hitting ScienceDirect `/search/api` or `/pdfft`**: Long `title=` queries
-   (>~150 chars) return HTTP 400 and rapidly trigger a 429 cooldown; `/pdfft`
-   is gated by a PoW challenge. Always use `/journal/issue/pdf-token` +
-   `/sdfe/pdf/download` with `>= 2` PIIs.
-5. **Inheriting heavy reasoning models for OA fallback subagents**: If subagents
+   desktop Chrome via `chrome-devtools` MCP (`background: true` while downloading,
+   `background: false` only when popping a CAPTCHA tab for the user to click).
+4. **Trusting HTTP 200 or filename alone**: Institutional repos and wrappers
+   frequently serve HTML shells, `HTTP 204` empty bodies, slide decks, or wrong
+   papers. Always enforce `%PDF-` magic + first-3-page title/author verification.
+5. **Hammering ScienceDirect `204` or IEEE `/?denied=`**: `HTTP 204` on
+   `/sdfe/pdf/download` means the UTC daily IP quota is exhausted; retrying
+   every few minutes only risks a longer Cloudflare block. Likewise, skipping
+   IEEE `stamp.jsp` (calling `getPDF.jsp` with empty `ref=`) triggers F5
+   `<APM_DO_NOT_TOUCH>` blocks.
+6. **Inheriting heavy reasoning models for OA fallback subagents**: If subagents
    are ever spawned for supplementary OA lookup, explicitly pass `Model: "flash"`.
