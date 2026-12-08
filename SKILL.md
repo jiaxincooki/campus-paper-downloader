@@ -213,12 +213,31 @@ on any new machine:
    (`--limit 0`, uses fast Crossref 40-DOI batch filter + `doi.org` fallback).
 2. If IEEE (`10.1109/*`) papers exist, run `campus_dl.py resolve-ieee` (`--limit 0`).
 3. Start `campus_dl.py serve --port 18999` as a background daemon (`IsDaemon: true`).
-   It binds strictly to `127.0.0.1` with CORS headers for Chrome same-origin
-   `fetch` handoff, validates every PDF's first 3 pages before atomic save, and
-   exposes `/ping`, `/reload_piis`, `/queue`, `/helper_pii`, `/save`, `/save_zip`,
-   and `/shutdown`.
+   It runs a multi-threaded `ThreadingHTTPServer` (with 30s socket timeout so
+   speculative or stalled Chrome preconnects never deadlock the server), binds
+   strictly to `127.0.0.1` with CORS headers, validates every PDF's first 3 pages
+   before atomic save, and exposes `/ping`, `/reload_piis`, `/queue`, `/helper_pii`,
+   `/save`, `/save_zip`, and `/shutdown`.
+4. **Mandatory 5-second LNA preflight before looping in Chrome**:
+   On Chrome 142+, public HTTPS pages calling `fetch('http://127.0.0.1:18999/...')`
+   trigger a **Local Network Access (LNA)** permission prompt. On a background tab
+   (`background: true`), that prompt is invisible and hangs `fetch()` indefinitely
+   until MCP times out! Before starting any batch loop, test `/ping` inside the
+   publisher tab with a **5-second `AbortController` timeout**:
+   - If `/ping` times out while local `curl http://127.0.0.1:18999/ping` succeeds,
+     **STOP IMMEDIATELY** — bring that tab to the foreground
+     (`select_page(bringToFront=True)`) and ask the user to click **Allow (允许)**
+     once, or hand off the foreground **Manual Console Mode** snippet.
 
 ### Step 4: Execute Publisher Playbooks (Different Publishers in Parallel, Same Publisher Gently Paced)
+**Fail-Fast & Transparent Escalation Rule**: Wrap every browser `fetch()` in an
+`AbortController` timeout (`15–25s` per article, `45s` per ZIP). Never burn
+multiple 3-minute MCP timeouts silently — if any tab hits an LNA prompt,
+Cloudflare challenge, `403`/`204`, or MCP disconnect, **stop immediately and
+report the exact cause & options to the user**. Never hand-type DOIs or
+arnumbers into scripts; always generate queues programmatically from
+`papers.json`, `ieee_arnumbers.json`, or `/queue`.
+
 Follow `references/publisher_playbooks.md` for exact JS templates:
 - **Taylor & Francis (`10.1080/*`)**: Run 1–2 polite workers against
   `/doi/pdf/{doi}?download=true` (`0.8s` delay). Stop immediately if any
@@ -226,14 +245,21 @@ Follow `references/publisher_playbooks.md` for exact JS templates:
 - **Elsevier ScienceDirect (`10.1016/*`)**: Use `/journal/issue/pdf-token` +
   `/sdfe/pdf/download` with **25 PIIs/ZIP** and **`6.5s–8.0s` pause**, capped
   at **175–200 articles per window**:
-  - On `HTTP 403 (CPE00001)` or `429`: immediately stop, read `Retry-After`
-    (or schedule an **18-minute** cooldown timer).
+  - On `HTTP 403`: **stop immediately** and extract readable error text (`CPE00001`
+    vs stale session). On a fresh background ScienceDirect tab, a first-call `403`
+    (even when `/pdf-token` returns `200` and the university banner is visible)
+    often resolves immediately once the user clicks **one** manual PDF download in
+    a foreground ScienceDirect tab to refresh the session cookie; if it is a true
+    `CPE00001` burst limit, wait **18 minutes**.
   - On `HTTP 204 No Content` (0-byte empty body while `/pdf-token` returns `200`):
     institutional IP has hit ScienceDirect's daily/long-window ZIP quota
     (servers reset on **UTC / GMT+0**). **Stop immediately** — do not keep
     retrying until UTC 00:00 (08:00 UTC+8) or next day.
-- **Springer Nature (`10.1007/*`)**: Run 2 workers on
-  `https://link.springer.com/content/pdf/{doi}.pdf` (`0.5s` delay).
+- **Springer Nature (`10.1007/*`)**: **Python campus-direct fast path** (no
+  Chrome needed! Verified **228/228** on campus IP) — 2 workers fetching
+  `https://link.springer.com/content/pdf/{doi}.pdf` at `0.5s` delay + local
+  `PDFVerifier.verify_bytes` (re-run once to pick up any transient socket timeout);
+  Chrome same-origin tab also works identically.
 - **Wiley (`10.1002/*`)**: Run serial `https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true`
   (`0.9s–1.0s` delay).
 - **IEEE Xplore (`10.1109/*`)**: Run serial two-step `stamp.jsp` -> `<iframe src>`
@@ -242,8 +268,10 @@ Follow `references/publisher_playbooks.md` for exact JS templates:
 - **SAGE China Mirror (`sage.cnpereading.com`)**: Click/intercept the `PDF`
   button's `GET /website/journal/download?articleId={id}` call rather than `/doi/pdf/`.
 - **Unsubscribed Publishers**: Verify on 1 article + university library catalog;
-  do not retry 403 paywall pages. Optionally use `openalex` if the user wants
-  open author copies.
+  do not retry 403 paywall pages. Optionally run a single polite OpenAlex OA
+  lookup for legitimate institutional-repository / arXiv author copies (verified
+  via `PDFVerifier`, skipping HTML shells/PoW pages), otherwise annotate cleanly
+  as unavailable.
 
 ### Step 5: Full 3-Page Audit, Reports & Delivery
 1. Run `campus_dl.py audit` across all target folders to verify every PDF on
@@ -294,7 +322,7 @@ stdout:
 | **Elsevier ScienceDirect** (`10.1016/*`) | **25 PIIs/ZIP**; burst >~225 PDFs/<10m -> `403 CPE00001` (~18m cooldown); daily IP cap (~250/day official on issue pages, ~100/day search; >~500/day -> **`HTTP 204` 0-byte** resetting on **UTC `GMT+0`**) | **25 PIIs/ZIP**, **`6.5s–8.0s` gap**, <=175–200/window; stop at once on `403` (18m cooldown) or `204/0-byte` (wait until UTC 00:00 / next day); NEVER touch `/pdfft` PoW |
 | **Taylor & Francis** (`10.1080/*`) | Very generous (400+ articles smoothly); occasional Cloudflare cookie refresh after ~350–380 hits | 1–2 workers at `0.8s` delay; stop immediately on `403`/Cloudflare HTML and ask user to re-verify once |
 | **IEEE Xplore** (`10.1109/*`) | **~10 articles per 15–18 min window**; #11 redirects to `/?denied=`; bare `&ref=` hits `<APM_DO_NOT_TOUCH>` | Always 2-step via `stamp.jsp` -> `<iframe src>`, serial `3.5s` delay, max **10/window**, 18m cooldown via `schedule` |
-| **Springer Nature** (`10.1007/*`) | No strict throttle observed across 53/53 | 2 workers on `/content/pdf/{doi}.pdf` at `0.5s` delay |
+| **Springer Nature** (`10.1007/*`) | No strict throttle observed across **228/228** | Python campus-direct (or Chrome) 2 workers on `/content/pdf/{doi}.pdf` at `0.5s` delay |
 | **Wiley Online Library** (`10.1002/*`) | Initial Cloudflare check per session, then smooth across 30/30 | Serial `/doi/pdfdirect/{doi}?download=true` at `0.9s–1.0s` delay |
 | **SAGE China Mirror** (`sage.cnpereading.com`) | `/doi/pdf/` returns HTML shell; button triggers `articleId` endpoint | Capture `/website/journal/download?articleId=...` from article page (`1.0s` delay) |
 
@@ -321,3 +349,28 @@ stdout:
    `<APM_DO_NOT_TOUCH>` blocks.
 6. **Inheriting heavy reasoning models for OA fallback subagents**: If subagents
    are ever spawned for supplementary OA lookup, explicitly pass `Model: "flash"`.
+7. **Silent hangs from Chrome 142+ Local Network Access (LNA) prompts on background tabs**:
+   Calling `fetch('http://127.0.0.1:18999/...')` from an HTTPS background tab
+   triggers an invisible LNA permission prompt and stalls until MCP's 3-minute
+   timeout. Always run a 5-second `AbortController` `/ping` preflight first; if
+   it times out while local `curl` works, immediately notify the user and pop
+   the tab to foreground (`bringToFront: true`) to click **Allow**, or use
+   Foreground Console Mode.
+8. **Returning large base64 ZIPs inline over MCP `evaluate_script`**:
+   If returning base64 bytes directly through `chrome-devtools` MCP without
+   `127.0.0.1`, keep each return under **3–5 PDFs (< 8MB)**. Returning a 15–25
+   article ScienceDirect ZIP in one call triggers
+   `inbound JSON-RPC frame exceeded the configured maximum line length` and
+   **permanently drops the MCP connection**! Always route large ZIPs through the
+   multi-threaded `127.0.0.1:18999` receiver (or slice `window.__zipB64` in <=3MB
+   chunks). Also note `chrome-devtools-mcp` enforces workspace-root restrictions
+   on `filePath`/`sourcePath`; fall back to inline `function` if access is denied.
+9. **Hand-typing DOIs/arnumbers or trusting foreign `.docx` status tags**:
+   Always generate queues programmatically from `papers.json` / `ieee_arnumbers.json`
+   (never hand-type IDs). When a `.docx` carries `【已下载】`/`【未下载】` tags
+   generated on another computer and the user asks to fill local gaps, reconcile
+   against the **actual local disk** rather than trusting the document's tags.
+10. **Failing silently instead of reporting blockers immediately**:
+    Never burn repeated 3-minute timeouts or loop on 403/Cloudflare errors without
+    telling the user. Fail fast (15–45s `AbortController`), state the exact error
+    and concrete next options immediately.

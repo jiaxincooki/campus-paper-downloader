@@ -29,7 +29,7 @@ campus-paper-downloader/
 | **Elsevier ScienceDirect** (`10.1016/*`) | `GET /journal/issue/pdf-token` + `POST /sdfe/pdf/download`（打包 ZIP，`>= 2` 篇） | **25 篇/ZIP**，包间 **`6.5s–8.0s`**，单窗控制在 175–200 篇内 | **三层限额**：① 单包最多 25 篇；② 短时突发超 ~225 篇易触发 Cloudflare **`403 (CPE00001)`**，静置冷却约 **18 分钟**恢复；③ 超出单日批量上限（官方标期刊页约 250 篇/天、检索页约 100 篇/天；高强度 >~500 篇/天）时，`/pdf-token` 仍返 `200`，但 `/sdfe/pdf/download` 会静默返回 **`HTTP 204 No Content`（0 字节）**。服务器按 **UTC（GMT+0）**计时（北京时间次日 **08:00** 为 UTC 0 点），遇 `204` **立即停手**等待跨日或换用官方 TDM API，切忌反复硬撞 |
 | **Taylor & Francis** (`10.1080/*`) | `GET /doi/pdf/{doi}?download=true` | 1–2 并发，间隔 **`0.8s`** | 限额非常宽松（实测 407/408 顺利下完）；连续 350–380 篇后可能出现一次 Cloudflare Cookie 刷新（`403` / 安全验证），在浏览器点过一次即可继续 |
 | **IEEE Xplore** (`10.1109/*`) | **两步法**：先 `GET /stamp/stamp.jsp?tp=&arnumber={arn}` 解析带完整 `&ref=` 的 `<iframe src>`，再拉 PDF | **单线程串行**，间隔 **`3.5s`**，每窗最多 **10 篇** | **严格滑动窗口限额：每 15–18 分钟稳定 10 篇**。第 11 篇会跳转到 `/?denied=`（无 iframe）；若跳过 `stamp.jsp` 直接裸调空 `ref=` 约 10 篇后易触发 `<APM_DO_NOT_TOUCH>` 反爬页。遇限流停手冷却 **18 分钟**即可分批稳收 |
-| **Springer Nature** (`10.1007/*`) | `GET /content/pdf/{doi}.pdf` | 2 并发，间隔 **`0.5s`** | 校园网直连几乎无拦截（实测 53/53 全过），PDF 流直接返回 |
+| **Springer Nature** (`10.1007/*`) | `GET /content/pdf/{doi}.pdf`（**Python 校园网直连即可，无需 Chrome**） | 2 并发，间隔 **`0.5s`** | 校园网直连几乎无拦截（实测 **228/228** 全过），Python 直接拉流校验最快最稳；偶发单篇超时重跑即可补齐 |
 | **Wiley Online Library** (`10.1002/*`) | `GET /doi/pdfdirect/{doi}?download=true` | 串行，间隔 **`0.9s–1.0s`** | 首次访问标签页过一次 Cloudflare 验证后即可稳定下载（实测 30/30 全过） |
 | **SAGE 中国镜像** (`sage.cnpereading.com`，如早期 *POM*) | 点击页面 `PDF` 按钮捕获 `GET /website/journal/download?articleId={ID}` | 串行，间隔 **`1.0s`** | `/doi/pdf/{doi}` 返回约 230KB 的 Next.js 网页壳，真实 PDF 需从按钮请求获取 `articleId` 下载 |
 | **INFORMS** (`10.1287/*`) | `GET /doi/pdf/{doi}?download=true` | 先测 **1 篇** | 较多国内高校未直订 INFORMS（或仅在 ProQuest/EBSCO 聚合库收录），若返回 `403` 请勿循环重试 |
@@ -171,4 +171,7 @@ uv run python campus-paper-downloader/scripts/campus_dl.py annotate-docx \
 - **为什么 ScienceDirect 不能直接用脚本单篇抓 `/pdfft`？** 因为单篇页带有 Elsevier `craft/challenge/pdf` 算力验证，而期刊目录页自带的官方多篇打包接口（`pdf-token` + `sdfe/pdf/download`）无需单篇算力验证，一次最多打包 25 篇正式版 PDF。
 - **为什么 ScienceDirect 过了北京 0 点还没恢复？** Elsevier 服务器时间使用 **UTC（GMT+0）**，北京时间次日 **08:00** 才是服务器的 0 点；当打包接口返回 `HTTP 204`（0 字节空包）时即表明当日或长窗配额已耗尽，请立即停止避免连累校园网出口 IP。
 - **遇到波兰语/法语/德语作者名校验失败怎么办？** `campus_dl.py` 已内置 Unicode NFKD 变音符号归一化（如 `Różycki` → `rozycki`、`Dauzère-Pérès` → `dauzere-peres`），自动兼容欧系姓名。
-- **学校未订购的出版社怎么办？** 若实测某出版社页面提示“订阅/登录”且 `/doi/pdf/` 返回 403（如部分高校未直订 INFORMS），请先在学校图书馆检索是否通过 ProQuest / EBSCO 聚合库收录，否则可通过学校图书馆「馆际互借与文献传递」获取。
+- **学校未订购的出版社怎么办？** 若实测某出版社页面提示“订阅/登录”且 `/doi/pdf/` 返回 403（如部分高校未直订 INFORMS），请勿循环重试；可先用 OpenAlex API 轻查一次高校机构库 / arXiv 合法作者稿（实测约可补回 30%，如 6/19，且自动过滤 HTML 壳页面），其余请查学校 ProQuest / EBSCO 聚合库或走「馆际互借与文献传递」。
+- **新版 Chrome（142+）为什么脚本一直转圈没反应？** 公开 HTTPS 网页向 `http://127.0.0.1:18999` 发送请求时，新版 Chrome 会弹出「允许该网站查找并连接到本地网络上的任何设备」权限提示；若标签页在后台会静默挂起直到超时。v1.4 起 `campus_dl.py serve` 已升级为多线程防阻塞服务器（`ThreadingHTTPServer` + 30 秒超时），且 AI 在批量运行前会先做 5 秒 `/ping` 探测，一旦发现挂起立即把标签页切到前台请你点一次**允许**（或切到前台 `F12 -> Console` 一键运行）。
+- **ScienceDirect 显示了本校名称，但首包打包下载仍返回 `HTTP 403` 怎么办？** 切忌循环硬刷！新开的后台标签页偶发缺少有效下载会话 Cookie，在 Chrome 前台打开 ScienceDirect 页面随便手动点一次 PDF 下载刷新会话后，官方批量 ZIP 接口往往会立刻恢复 `200`；若响应正文明确含 `CPE00001` 则属于突发冷却，静置约 18 分钟即可。
+- **通过 AI 的 Chrome MCP 下载大包 ZIP 为什么会断连？** `chrome-devtools` MCP 对单次 `evaluate_script` 返回值有 JSON-RPC 帧长度上限，15～25 篇的 ScienceDirect 大 ZIP 直接内联 base64 返回会导致 MCP 断连。大 ZIP 必须走本机 `127.0.0.1:18999` 多线程接收器（若 MCP 断开，直接用上方**方式二的前台 Console 一键脚本**，1 分钟即可无缝接管跑完）。

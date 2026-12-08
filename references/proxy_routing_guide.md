@@ -34,11 +34,18 @@ client opens it instantly. Three campus/CERNET quirks explain 95% of cases:
      may still point to a dead `127.0.0.1` port — switch it OFF if no proxy is
      running.
 
-> **Chrome Private Network Access Prompt**: When a webpage on
-> `https://www.sciencedirect.com` or `https://www.tandfonline.com` sends a
-> verified PDF to your local `http://127.0.0.1:18999` receiver, newer Chrome
-> versions may display a one-time prompt asking permission to access local
-> network devices — click **Allow (允许)**.
+> **Chrome 142+ Local Network Access (LNA) Prompt (CRITICAL for Background Tabs)**:
+> When a public HTTPS webpage (`https://www.sciencedirect.com`,
+> `https://www.tandfonline.com`, etc.) sends a PDF to your local
+> `http://127.0.0.1:18999` receiver, newer Chrome versions display a one-time
+> prompt asking permission to *"look for and connect to any device on your local
+> network"*.
+> - If that tab is in the **background**, the prompt is invisible and every
+>   `fetch('http://127.0.0.1:18999/...')` will **hang silently**!
+> - **Always test `/ping` with a 5-second `AbortController` timeout first**. If it
+>   times out while `curl http://127.0.0.1:18999/ping` succeeds, bring the tab to
+>   the foreground so the user can click **Allow (允许)** once, or switch to
+>   Foreground Console Mode (`F12 -> Console`).
 
 ---
 

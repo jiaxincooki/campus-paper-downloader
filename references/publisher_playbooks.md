@@ -13,13 +13,46 @@ listening on `http://127.0.0.1:18999`.
 
 ---
 
+## Preflight: 5-Second LNA Ping, Fail-Fast Timeout & MCP Frame Limit
+
+1. **Always run a 5-second `/ping` check before looping** (detects Chrome 142+
+   Local Network Access prompts on background tabs immediately instead of hanging
+   for 3 minutes):
+   ```javascript
+   async () => {
+     const ctrl = new AbortController();
+     const tid = setTimeout(() => ctrl.abort('lna_or_receiver_timeout_5s'), 5000);
+     try {
+       const r = await fetch('http://127.0.0.1:18999/ping', {signal: ctrl.signal});
+       return {ok: r.ok, data: await r.json()};
+     } catch (e) {
+       return {ok: false, err: String(e)};
+     } finally { clearTimeout(tid); }
+   }
+   ```
+   - If this returns `lna_or_receiver_timeout_5s` while local `curl http://127.0.0.1:18999/ping`
+     succeeds, Chrome is waiting on the **"Allow this site to access devices on
+     your local network"** prompt! Bring the tab to foreground and ask the user to
+     click **Allow** once (or switch to Foreground Console Mode).
+2. **Never return >8MB base64 inline via `chrome-devtools` MCP**:
+   - Small inline base64 batches (1–5 PDFs, <8MB) work cleanly if `127.0.0.1` is
+     unavailable, **but a 15–25 article ScienceDirect ZIP (~20–40MB base64)
+     exceeds MCP's JSON-RPC max frame size and terminates the MCP connection!**
+   - Always send ScienceDirect ZIPs to the multi-threaded `127.0.0.1:18999/save_zip`
+     receiver (either via background tab after LNA Allow or via Foreground Console Mode).
+3. **Always wrap per-request `fetch()` in an `AbortController` timeout** (`25s`
+   for single PDFs, `45s` for ScienceDirect ZIPs) and report any blocker to the
+   user immediately.
+
+---
+
 ## Verified Publisher Quota Summary
 
 | Publisher / Prefix | Verified Channel | Safe Concurrency & Pacing | Observed Hard/Soft Quotas & Reset Behavior |
 |---|---|---|---|
 | **Taylor & Francis** (`10.1080/*`) | `GET /doi/pdf/{doi}?download=true` | 1–2 concurrent workers, `0.8s–0.9s` gap | Very generous (400+ articles smoothly); occasional Cloudflare cookie refresh after ~350–380 hits (`403`/HTML challenge -> ask user to re-verify once) |
 | **Elsevier ScienceDirect** (`10.1016/*`) | `GET /journal/issue/pdf-token` + `POST /sdfe/pdf/download` (`>= 2` PIIs) | **25 PIIs/ZIP**, `6.5s–8.0s` gap (175–200 articles/window) | **3-tier limit**: (1) `<= 25` PIIs/ZIP; (2) burst >~225 PDFs in <10 min triggers Cloudflare `403 CPE00001` (~18 min cooldown); (3) **daily IP quota** (official docs: ~250/day on issue pages, ~100/day on search; heavy runs >~500/day return **`HTTP 204 No Content` / 0-byte** from `/sdfe/pdf/download` while `/pdf-token` still returns `200`). Resets on **UTC (`GMT+0`)** / rolling 24h window — STOP immediately on `204/0-byte`! |
-| **Springer Nature** (`10.1007/*`) | `GET /content/pdf/{doi}.pdf` | 2 concurrent workers, `0.5s` gap | No challenge observed across 53/53 articles; clean direct PDF stream |
+| **Springer Nature** (`10.1007/*`) | `GET /content/pdf/{doi}.pdf` (Python direct or Chrome) | 2 concurrent workers, `0.5s` gap | No challenge observed across **228/228** articles; clean direct PDF stream even directly from Python on campus IP |
 | **Wiley Online Library** (`10.1002/*`) | `GET /doi/pdfdirect/{doi}?download=true` | Serial, `0.9s–1.0s` gap | Initial Cloudflare check in tab, then 30/30 clean PDF downloads |
 | **IEEE Xplore** (`10.1109/*`) | **2-step**: `GET /stamp/stamp.jsp?tp=&arnumber={arn}` -> parse `<iframe src>` -> fetch PDF | Serial, `3.0s–3.5s` gap, **max 10 articles/window** | **Strict window quota (~10 articles per 15–18 min)**. Article #11 redirects to `/document/{arn}/?denied=` (`no_iframe`); skipping `stamp.jsp` (bare `&ref=`) quickly hits `<APM_DO_NOT_TOUCH>` challenge. Cooling ~18 min between batches cleanly completes 56/56 |
 | **SAGE China Mirror** (`sage.cnpereading.com`, e.g. *POM*) | Click `PDF` button or capture `GET /website/journal/download?articleId={id}` | Serial, `1.0s` gap | `/doi/pdf/{doi}` returns a ~230KB HTML SPA shell; real PDF comes from `/website/journal/download?articleId=...` |
@@ -111,7 +144,15 @@ async () => {
     only the needed `index` in `?indices=...`.
   - **Optimal sustainable pacing**: **25 PIIs per ZIP** with **`6.5s–8.0s` pause**,
     capped at **175–200 papers per window** (~15–20 min cooldown between windows).
-  - **HTTP 403 (`CPE00001`)**: Short-term burst WAF block; wait ~18 minutes.
+  - **HTTP 403 (`CPE00001` vs stale/fresh background tab session)**:
+    Immediately stop and inspect the readable text of the 403 HTML body (strip
+    `<script>`/`<style>`/tags and look for `CPE\d+`). On a freshly opened
+    background ScienceDirect tab, a first-call `403` on `/sdfe/pdf/download`
+    (even when `/pdf-token` returns `200` and the institutional banner is visible)
+    frequently clears immediately once the user clicks **one** manual PDF download
+    in a foreground ScienceDirect tab to refresh the session cookie. If the body
+    confirms a `CPE00001` burst limit, cool down for **~18 minutes** without
+    retrying.
   - **HTTP 204 No Content (0-byte response from `/sdfe/pdf/download` while `/pdf-token` returns `200`)**:
     Indicates the institutional IP has exhausted ScienceDirect's daily/long-window
     ZIP quota (servers track UTC/GMT+0 day boundaries). **Stop immediately** — do
@@ -188,9 +229,13 @@ async () => {
 ## 3. Springer Nature (`10.1007/*`: Annals of Operations Research, Journal of Scheduling, etc.)
 
 - **Verified tab origin**: Any article page on `https://link.springer.com/...`
+  *(or **no Chrome needed at all** — on a verified campus IP, Python `urllib` +
+  `certifi` with 2 workers and `0.5s` delay directly downloads genuine `%PDF-`
+  bytes across **228/228** articles and validates pages 1–3 via `campus_dl.PDFVerifier`;
+  simply re-run once to pick up any occasional transient socket timeout)*.
 - **Endpoint**: `GET https://link.springer.com/content/pdf/{doi}.pdf`
 - **Observed behavior**: Direct PDF stream with institutional IP, zero challenge
-  or throttling across 53/53 articles using 2 workers and `0.5s` spacing.
+  or throttling across **228/228** articles using 2 workers and `0.5s` spacing.
 
 ```javascript
 async () => {
@@ -360,9 +405,13 @@ async () => {
 
 - **Endpoint (when subscribed)**: `GET https://pubsonline.informs.org/doi/pdf/{doi}?download=true`
 - **Subscription check first**: Many universities do not subscribe to INFORMS
-  directly (or only via aggregators like ProQuest/EBSCO). Test **1** article
-  first: if `/doi/pdf/` returns HTTP 403, do NOT loop all DOIs. Optionally check
-  `openalex` for open author manuscripts, or annotate cleanly as unavailable.
+  directly (or only via aggregators like ProQuest/EBSCO). Test **1** article per
+  journal first: if `/doi/pdf/` returns HTTP 403, do NOT loop all DOIs. You can
+  run a single polite OpenAlex API pass (`https://api.openalex.org/works/https://doi.org/{doi}`)
+  from Python to recover legitimate institutional-repository / arXiv author copies
+  (verified ~30% recovery, e.g. 6/19, while `PDFVerifier` automatically rejects
+  small HTML shells/PoW wrappers from repos like HAL or DUO); mark the rest cleanly
+  as unavailable.
 
 ---
 

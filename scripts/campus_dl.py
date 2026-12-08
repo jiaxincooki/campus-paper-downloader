@@ -38,7 +38,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -743,7 +743,22 @@ def cmd_serve(args: argparse.Namespace) -> None:
     load_piis()
     load_ieee()
 
+    class _CampusThreadingServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    save_lock = threading.Lock()
+
     class ReceiverHandler(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(30)
+            except OSError:
+                pass
+
         def log_message(self, fmt: str, *a: Any) -> None:
             pass
 
@@ -823,8 +838,11 @@ def cmd_serve(args: argparse.Namespace) -> None:
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length) if length > 0 else b""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(length) if length > 0 else b""
+            except (TimeoutError, socket.timeout, OSError):
+                return
 
             if parsed.path == "/save_zip":
                 cand_indices = [int(x) for x in qs.get("indices", [""])[0].split(",") if x.strip().isdigit()]
@@ -835,7 +853,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             data, "single.pdf", cand_indices, papers_by_idx, idx_by_pii
                         )
                         if paper:
-                            save_atomic(workspace, paper, data)
+                            with save_lock:
+                                save_atomic(workspace, paper, data)
                             saved.append({"index": paper["index"], "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
                             print(f"[SAVED-1] #{paper['index']:3d} ({pages:2d}p, {len(data)//1024:4d}KB) {msg}", flush=True)
                         else:
@@ -850,7 +869,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
                                     pdf_bytes, name, cand_indices, papers_by_idx, idx_by_pii
                                 )
                                 if paper:
-                                    save_atomic(workspace, paper, pdf_bytes)
+                                    with save_lock:
+                                        save_atomic(workspace, paper, pdf_bytes)
                                     saved.append({
                                         "index": paper["index"],
                                         "pages": pages,
@@ -883,14 +903,15 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 return
             ok, pages, msg = PDFVerifier.verify_bytes(data, paper)
             if ok:
-                save_atomic(workspace, paper, data)
+                with save_lock:
+                    save_atomic(workspace, paper, data)
                 print(f"[SAVED] #{idx:3d} ({pages:2d}p, {len(data)//1024:4d}KB) {msg}", flush=True)
                 self._send_json(200, {"ok": True, "index": idx, "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
             else:
                 print(f"[REJECT] #{idx:3d} ({len(data)//1024}KB) {msg}", flush=True)
                 self._send_json(200, {"ok": False, "index": idx, "pages": pages, "size_kb": round(len(data) / 1024, 1), "msg": msg})
 
-    srv = HTTPServer((args.host, args.port), ReceiverHandler)
+    srv = _CampusThreadingServer((args.host, args.port), ReceiverHandler)
     print(f"Campus PDF+ZIP Receiver listening on http://{args.host}:{args.port} (papers={len(papers_by_idx)}, piis={len(pii_by_idx)})", flush=True)
     srv.serve_forever()
 
