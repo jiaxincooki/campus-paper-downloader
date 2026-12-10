@@ -436,13 +436,38 @@ CNKI (`https://kns.cnki.net`) behaves fundamentally differently from Western pub
    - **Puzzle CAPTCHA (~every 18–25 downloads)**: If a tab redirects to CNKI's puzzle verification page (`verify` / `拼图校验`), **STOP immediately**, close any duplicate challenge tabs, and bring **1** challenge tab to the foreground (`bringToFront: true`) for the user to drag the puzzle piece once. As soon as the user completes it, that article downloads automatically and the remaining queue can resume.
    - **Campus IP session timeout (`c_m_expire`, ~20 minutes)**: If a tab redirects to CNKI's login/session-expired page, click the campus **"IP自动登录"** button (or ask the user to refresh login once) to restore institutional downloads seamlessly.
 4. **Local collection, CJK verification (`pypdf` + `PyMuPDF` + visual check), and cleanup**:
-   - Match newly downloaded PDFs from Chrome's Downloads folder against paper metadata by normalized CJK title, copy/rename to `seq_[Journal_Year]_Title_FirstAuthor.pdf` inside the isolated task folder, and clean up the raw files (and duplicate `(1)` files) from Chrome's Downloads folder.
+   - Check Chrome's actual `download.default_directory` in `Preferences` first (also reported by `campus_dl.py diagnose`) instead of assuming `~/Downloads`.
+   - Match newly downloaded PDFs from Chrome's actual download directory against paper metadata by normalized CJK title, copy/rename to `seq_[Journal_Year]_Title_FirstAuthor.pdf` inside the isolated task folder, and clean up the raw files (and duplicate `(1)` files) from Chrome's Downloads folder.
+   - **Strict Page-1 metadata-zone verification**: Never pass a Chinese PDF when `auth=0` (even if 3-page title bigram overlap is high), and always check SHA-256 duplicates across saved PDFs in `audit`.
    - **Early 2010–2018 Founder custom-font trap**: Many older CNKI Chinese journal PDFs use custom Founder CMap encodings that extract as garbled characters in `pypdf`. Always run with `--with pymupdf` so `campus_dl.PDFVerifier` automatically falls back to `PyMuPDF` (`fitz`)!
    - **Pure scanned / vector-outline PDFs (e.g., 2010–2011 issues)**: When page count and file size are normal (`>= 4` pages) but both `pypdf` and `PyMuPDF` extract `< 15` CJK characters, **do NOT delete as corrupt** — render page 1 to a PNG (`doc[0].get_pixmap(dpi=150).save("p1.png")`) and visually verify title/author before marking verified.
 
 ---
 
-## 9. Extending to Other Subscribed Publishers
+## 9. Chinese Official Journal Open-Access Portals & Cross-Source Parallelism
+
+Before sending a large Chinese journal checklist straight to CNKI (which triggers puzzle CAPTCHAs every ~18–25 papers), **probe 1 sample article per journal's official website first**. Most top Chinese engineering/management journals serve authentic, zero-CAPTCHA full-text PDFs directly via HTTP:
+
+| Platform / Journal Family | Observed Official PDF Endpoint Pattern | Practical Notes & Mitigations |
+|---|---|---|
+| **Magtech (玛格泰克)** (`cims-journal.cn`, `cmemo.org.cn`, `cjmenet.com.cn`, `jorms.net`, `zgglkx.com`) | Parse `<meta name="citation_pdf_url">` -> `/CN/article/downloadArticleFile.do?attachType=PDF&id={id}` (send `Referer: <article_url>`) | Bypass overseas proxy (`ProxyHandler({})`). Older IIS/Tomcat servers (e.g., `cmemo.org.cn`) throw OpenSSL 3 `UNEXPECTED_EOF_WHILE_READING`: set `OP_LEGACY_SERVER_CONNECT` + `TLSVersion.TLSv1_2`, and fall back to Windows native `curl.exe --noproxy *` (Schannel) on persistent TLS/reset errors. Some portals (e.g., CIMS) cap total IP bandwidth (~80–120 KB/s): use 3–5 workers + a chunked wall-clock timeout (`90–180s`). |
+| **AllJournals (仁和)** (`kzyjc.alljournals.cn`) | Replace `/article/abstract/{id}` with `/article/pdf/{id}` (or `<meta name="citation_pdf_url">`) | Fast, clean direct PDF stream; fall back to CNKI for rare early missing PDFs. |
+| **SciEngine / University Portals** (`iej.gdut.edu.cn`, `aas.net.cn`) | `/cn/article/pdf/preview/{doi}.pdf` (check `<meta name="citation_pdf_url">` when URL uses `/article/id/` without DOI) | Fast direct PDF; if `/preview/{id}.pdf` returns 0 bytes for early issues, fall back to CNKI. |
+| **iJournals (勤云)** (`jcta.ijournals.cn`) | `create_pdf.aspx?file_no=...` often returns `<script src="/_guard/html.js?js=easy_slider_html">` | **Never attempt to solve or bypass the slider.** Stop the portal immediately and download via campus CNKI in parallel. |
+
+### Cross-Source Streaming Pipeline (Official Portals + CNKI + Persistent QA Subagent)
+
+1. **Multi-source parallel producers**: Launch a Python multi-domain thread pool for all clean official journal websites **in parallel** with Chrome MCP CNKI downloads for slider-gated journals or single-article failures. Because each domain has its own independent rate limit, total wall-clock time drops dramatically while minimizing CNKI CAPTCHA prompts.
+2. **Slow-site split-loading**: When one clean official portal is slow (e.g., CIMS at ~100 KB/s) and campus CNKI also indexes those papers at ~5 MB/s, assign disjoint ID ranges to the official Python pool and the CNKI tab pipeline simultaneously — both write atomically (`*.part` -> `os.replace`) and skip already-saved files.
+3. **Mandatory Independent QA Auditor Subagent (Producer-Consumer Isolation)**:
+   - **Immediate local check (~20–50ms/PDF)**: Run `PDFVerifier.verify_bytes` (`pypdf` + `PyMuPDF`) inside the download worker/receiver as each PDF lands.
+   - **Always spawn 1 persistent `Model: "flash"` `Independent PDF QA Auditor` at download start (all batch sizes)**: Launch it in parallel with the first download call so its startup is completely hidden behind network I/O (zero speed penalty). Feed newly landed files/reports continuously via `send_message` so it independently audits every verification parameter (`p1_bg`, `lcs`, `auth`, `pages`, `sha256` duplicates), catches any `auth=0` or parser loopholes, and **personally opens/renders Page 1** to visually confirm any disputed, borderline, or scanned/Founder-font PDF before final sign-off and packaging. (Never spawn 100+ cold-start one-per-paper subagents; reuse the same persistent QA subagent via `send_message`.)
+   - **Single Chrome MCP Owner Rule**: Never let multiple subagents drive the **same** `chrome-devtools` MCP browser or collide on the same rate-limited host (CNKI, ScienceDirect, IEEE). Keep Chrome MCP single-owner while non-browser HTTP workers and `flash` QA subagents run in parallel beside it.
+4. **Founder PUA & vector-font PDFs**: Sanitize Private Use Area characters (`\ue000–\uf8ff`, e.g., `\ue003`) from titles/filenames/URLs before HTTP requests. Many 2010–2021 Chinese official PDFs embed outlined/Founder fonts with zero extractable CJK text: stage files with `>= 3` pages and `>= 80 KB` into `needs_visual_check/`, and immediately hand them via `send_message` to the persistent `flash` QA subagent to render page 1 via PyMuPDF and visually confirm title/authors while downloads continue uninterrupted.
+
+---
+
+## 10. Extending to Other Subscribed Publishers
 
 Before adding another publisher:
 1. Open **1** sample DOI in a background Chrome tab under campus direct routing.

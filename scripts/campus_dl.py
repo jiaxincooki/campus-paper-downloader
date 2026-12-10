@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import difflib
+import hashlib
 import io
 import json
 import logging
@@ -599,19 +601,74 @@ def cmd_resolve_ieee(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 class PDFVerifier:
-    """Verifies PDF integrity and matches first-3-pages content to paper metadata."""
+    """Verifies PDF integrity and matches page-1/first-3-pages content to paper metadata."""
+
+    _CJK_BODY_CUT_RE = re.compile(
+        r"(?:0前言|1引言|1绪论|1概述|参考文献|1introduction|references)",
+        re.IGNORECASE,
+    )
 
     @staticmethod
-    def _extract_first_pages(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str]:
+    def _parse_cjk_authors(raw: str) -> list[str]:
+        """Parse Chinese author strings separated by semicolons, commas, dunhao, or spaces."""
+        text = (raw or "").strip()
+        if not text:
+            return []
+        has_explicit_sep = bool(re.search(r"[;；,，、/]+", text))
+        authors: list[str] = []
+        if has_explicit_sep:
+            for part in re.split(r"[;；,，、/]+", text):
+                # Join inner spaces in names like "吴 锐" while stripping affiliations/digits
+                cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", part))
+                if len(cjk) >= 2:
+                    authors.append(cjk)
+        else:
+            tokens = [
+                "".join(re.findall(r"[\u4e00-\u9fff]+", tok))
+                for tok in re.split(r"\s+", text)
+            ]
+            tokens = [t for t in tokens if t]
+            i = 0
+            while i < len(tokens):
+                # Merge split 2-char Chinese names written as "张 静"
+                if len(tokens[i]) == 1 and i + 1 < len(tokens) and len(tokens[i + 1]) == 1:
+                    authors.append(tokens[i] + tokens[i + 1])
+                    i += 2
+                else:
+                    if len(tokens[i]) >= 2:
+                        authors.append(tokens[i])
+                    i += 1
+        seen: set[str] = set()
+        out: list[str] = []
+        for a in authors:
+            if a not in seen:
+                seen.add(a)
+                out.append(a)
+        return out
+
+    @classmethod
+    def _cjk_meta_zone(cls, page1_compact: str) -> str:
+        """Return page-1 header/title/author/abstract zone, excluding body/references citations."""
+        m = cls._CJK_BODY_CUT_RE.search(page1_compact)
+        if m and m.start() >= 80:
+            return page1_compact[: min(m.start(), 1200)]
+        return page1_compact[:1000]
+
+    @staticmethod
+    def _extract_pages_split(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str, str]:
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(io.BytesIO(pdf_bytes))
         npages = len(reader.pages)
-        txt = " ".join((reader.pages[i].extract_text() or "") for i in range(min(max_pages, npages)))
-        return npages, re.sub(r"-\s+", "", fold_ascii(txt))
+        page_texts = [
+            re.sub(r"-\s+", "", fold_ascii(reader.pages[i].extract_text() or ""))
+            for i in range(min(max_pages, npages))
+        ]
+        p1 = page_texts[0] if page_texts else ""
+        return npages, p1, " ".join(page_texts)
 
     @staticmethod
-    def _extract_first_pages_pymupdf(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str] | None:
+    def _extract_pages_split_pymupdf(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str, str] | None:
         try:
             import pymupdf  # type: ignore
         except ImportError:
@@ -619,41 +676,72 @@ class PDFVerifier:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
             npages = len(doc)
-            txt = " ".join((doc[i].get_text() or "") for i in range(min(max_pages, npages)))
-            return npages, re.sub(r"-\s+", "", fold_ascii(txt))
+            page_texts = [
+                re.sub(r"-\s+", "", fold_ascii(doc[i].get_text() or ""))
+                for i in range(min(max_pages, npages))
+            ]
+            p1 = page_texts[0] if page_texts else ""
+            return npages, p1, " ".join(page_texts)
         finally:
             doc.close()
 
-    @staticmethod
-    def score_text(low_text: str, paper: dict[str, Any]) -> tuple[bool, float, str]:
+    @classmethod
+    def _extract_first_pages(cls, pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str]:
+        npages, _, all_txt = cls._extract_pages_split(pdf_bytes, max_pages=max_pages)
+        return npages, all_txt
+
+    @classmethod
+    def _extract_first_pages_pymupdf(cls, pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str] | None:
+        res = cls._extract_pages_split_pymupdf(pdf_bytes, max_pages=max_pages)
+        return (res[0], res[2]) if res is not None else None
+
+    @classmethod
+    def score_text(
+        cls,
+        low_text: str,
+        paper: dict[str, Any],
+        page1_text: str | None = None,
+    ) -> tuple[bool, float, str]:
         title = paper.get("title") or ""
-        cjk_title = [ch for ch in title if "\u4e00" <= ch <= "\u9fff"]
+        cjk_title = "".join(ch for ch in title if "\u4e00" <= ch <= "\u9fff")
         if len(cjk_title) >= 4:
-            compact = re.sub(r"[\W_]+", "", low_text, flags=re.UNICODE)
-            cjk_in_text = sum(1 for ch in compact if "\u4e00" <= ch <= "\u9fff")
-            if cjk_in_text < 15:
+            p1_src = page1_text if page1_text is not None else low_text
+            compact_p1 = re.sub(r"[\W_]+", "", p1_src, flags=re.UNICODE)
+            cjk_in_p1 = sum(1 for ch in compact_p1 if "\u4e00" <= ch <= "\u9fff")
+            if cjk_in_p1 < 15:
                 return False, 0.0, "cjk_no_text_needs_pymupdf_or_visual"
+
+            meta_zone = cls._cjk_meta_zone(compact_p1)
             cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", title)
             bigrams = [run[i : i + 2] for run in cjk_runs for i in range(len(run) - 1)]
             if bigrams:
-                matched_bg = sum(1 for bg in bigrams if bg in compact)
+                matched_bg = sum(1 for bg in bigrams if bg in meta_zone)
                 bg_ratio = matched_bg / len(bigrams)
-                bg_detail = f"bg={matched_bg}/{len(bigrams)}"
+                bg_detail = f"p1_bg={matched_bg}/{len(bigrams)}"
             else:
-                matched_ch = sum(1 for ch in cjk_title if ch in compact)
+                matched_ch = sum(1 for ch in cjk_title if ch in meta_zone)
                 bg_ratio = matched_ch / len(cjk_title)
-                bg_detail = f"cjk={matched_ch}/{len(cjk_title)}"
-            cjk_authors = [
-                re.sub(r"[\W_]+", "", a.strip(), flags=re.UNICODE)
-                for a in re.split(r"[;；,，、]+", paper.get("authors") or "")
-                if a.strip()
-            ]
-            cjk_authors = [a for a in cjk_authors if len(a) >= 2]
-            matched_auth = sum(1 for a in cjk_authors if a in compact)
+                bg_detail = f"p1_cjk={matched_ch}/{len(cjk_title)}"
+
+            lcs = difflib.SequenceMatcher(None, cjk_title, meta_zone, autojunk=False).find_longest_match(
+                0, len(cjk_title), 0, len(meta_zone)
+            )
+            lcs_ratio = lcs.size / len(cjk_title)
+
+            cjk_authors = cls._parse_cjk_authors(paper.get("authors") or "")
+            matched_auth = sum(1 for a in cjk_authors if a in meta_zone)
             auth_ratio = matched_auth / len(cjk_authors) if cjk_authors else 1.0
-            ok = (bg_ratio >= 0.45 and (not cjk_authors or matched_auth > 0)) or (bg_ratio >= 0.65 and len(bigrams) >= 4)
-            score = auth_ratio * 2.0 + bg_ratio * 3.0
-            detail = f"{bg_detail},auth={matched_auth}/{len(cjk_authors)}"
+            detail = f"{bg_detail},lcs={lcs_ratio:.2f},auth={matched_auth}/{len(cjk_authors)}"
+
+            # Strict CJK gate: NEVER pass auth=0 when authors are known (prevents same-domain swap!)
+            if cjk_authors:
+                if matched_auth == 0:
+                    return False, bg_ratio, f"auth_miss:{detail}"
+                ok = bg_ratio >= 0.60 and (lcs_ratio >= 0.35 or bg_ratio >= 0.80)
+            else:
+                # When author metadata is absent, require strong contiguous title match on page 1
+                ok = bg_ratio >= 0.85 and lcs_ratio >= 0.60
+            score = auth_ratio * 2.5 + bg_ratio * 2.5 + lcs_ratio * 1.0
             return ok, score, detail
 
         if not title or len(low_text.strip()) < 80:
@@ -671,8 +759,20 @@ class PDFVerifier:
         matched_auth = sum(1 for s in surnames if s in low_text)
         auth_ratio = matched_auth / len(surnames) if surnames else 1.0
 
-        # Accept if (title >= 60% AND >= 1 author matches) OR strong title >= 85% (handles garbled legacy PDF fonts)
-        ok = (kw_ratio >= 0.60 and (not surnames or matched_auth > 0)) or (kw_ratio >= 0.85 and len(kws) >= 4)
+        # Check contiguous 4-word title phrase for strict fallback when legacy fonts garble an author surname
+        title_words = [w for w in re.findall(r"[a-z0-9]+", fold_ascii(title)) if len(w) >= 2]
+        compact_en = re.sub(r"[^a-z0-9]+", " ", low_text)
+        phrase_hit = False
+        if len(title_words) >= 4:
+            for i in range(len(title_words) - 3):
+                if " ".join(title_words[i : i + 4]) in compact_en:
+                    phrase_hit = True
+                    break
+
+        ok = (
+            (kw_ratio >= 0.60 and (not surnames or matched_auth > 0))
+            or (kw_ratio >= 0.90 and len(kws) >= 5 and phrase_hit)
+        )
         score = auth_ratio * 2.0 + kw_ratio * 3.0
         detail = f"kw={matched_kw}/{len(kws)},auth={matched_auth}/{len(surnames)}"
         return ok, score, detail
@@ -684,7 +784,7 @@ class PDFVerifier:
         if b"%PDF-" not in data[:1024]:
             return False, 0, "not_pdf_magic"
         try:
-            npages, low = cls._extract_first_pages(data, max_pages=3)
+            npages, p1, low = cls._extract_pages_split(data, max_pages=3)
             if npages < min_pages:
                 return False, npages, f"too_few_pages:{npages}"
             if npages <= 2 and any(
@@ -692,22 +792,22 @@ class PDFVerifier:
                 for bad in ("access denied", "not authorized", "purchase pdf", "403 forbidden", "sign in to view")
             ):
                 return False, npages, "paywall_stub"
-            ok, _, detail = cls.score_text(low, paper)
+            ok, _, detail = cls.score_text(low, paper, page1_text=p1)
             if not ok and any("\u4e00" <= ch <= "\u9fff" for ch in (paper.get("title") or "")):
-                mu = cls._extract_first_pages_pymupdf(data, max_pages=3)
+                mu = cls._extract_pages_split_pymupdf(data, max_pages=3)
                 if mu is not None:
-                    npages, low_mu = mu
-                    ok2, _, detail2 = cls.score_text(low_mu, paper)
+                    npages, p1_mu, low_mu = mu
+                    ok2, _, detail2 = cls.score_text(low_mu, paper, page1_text=p1_mu)
                     if ok2:
                         return True, npages, f"ok_pymupdf({detail2})"
                     detail = f"pymupdf:{detail2}"
             return ok, npages, f"{'ok' if ok else 'mismatch'}({detail})"
         except Exception as e:
-            mu = cls._extract_first_pages_pymupdf(data, max_pages=3)
+            mu = cls._extract_pages_split_pymupdf(data, max_pages=3)
             if mu is not None:
-                npages, low_mu = mu
+                npages, p1_mu, low_mu = mu
                 if npages >= min_pages:
-                    ok2, _, detail2 = cls.score_text(low_mu, paper)
+                    ok2, _, detail2 = cls.score_text(low_mu, paper, page1_text=p1_mu)
                     return ok2, npages, f"{'ok_pymupdf' if ok2 else 'mismatch_pymupdf'}({detail2})"
             return False, 0, f"pypdf_err:{type(e).__name__}"
 
@@ -733,9 +833,9 @@ class PDFVerifier:
                     return papers_by_idx[idx], pages, f"pii_match:{msg}"
                 return None, pages, f"pii_verify_fail(#{idx}):{msg}"
 
-        # 2. Best-score first-3-pages content match across candidate_indices
+        # 2. Best-score page-1 / first-3-pages content match across candidate_indices
         try:
-            npages, low = cls._extract_first_pages(pdf_bytes, max_pages=3)
+            npages, p1, low = cls._extract_pages_split(pdf_bytes, max_pages=3)
             if npages < 2:
                 return None, npages, f"too_few_pages:{npages}"
         except Exception as e:
@@ -747,7 +847,7 @@ class PDFVerifier:
             paper = papers_by_idx.get(idx)
             if not paper:
                 continue
-            ok, score, detail = cls.score_text(low, paper)
+            ok, score, detail = cls.score_text(low, paper, page1_text=p1)
             if ok:
                 t_words = set(re.findall(r"[a-z0-9]{4,}", fold_ascii(paper.get("title") or "")))
                 bonus = 0.5 * (len(ename_words & t_words) / max(1, len(ename_words)))
@@ -988,6 +1088,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
     checked = 0
     flagged: list[dict[str, Any]] = []
     by_folder: dict[str, int] = {}
+    hash_groups: dict[str, list[dict[str, Any]]] = {}
 
     for fdr_name in folders:
         fdr = workspace / fdr_name
@@ -999,10 +1100,17 @@ def cmd_audit(args: argparse.Namespace) -> None:
             cnt += 1
             checked += 1
             p = by_key.get((fdr_name, fp.name))
+            raw_bytes = fp.read_bytes()
+            sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+            hash_groups.setdefault(sha, []).append({
+                "index": p["index"] if p else None,
+                "folder": fdr_name,
+                "filename": fp.name,
+            })
             if not p:
                 flagged.append({"folder": fdr_name, "filename": fp.name, "reason": "unlisted_filename"})
                 continue
-            ok, pages, msg = PDFVerifier.verify_bytes(fp.read_bytes(), p, min_pages=args.min_pages)
+            ok, pages, msg = PDFVerifier.verify_bytes(raw_bytes, p, min_pages=args.min_pages)
             if not ok or pages > args.max_pages:
                 reason = msg if not ok else f"suspect_too_long({pages}p>{args.max_pages}p)"
                 flagged.append({
@@ -1011,19 +1119,41 @@ def cmd_audit(args: argparse.Namespace) -> None:
                     "filename": fp.name,
                     "pages": pages,
                     "size_kb": round(fp.stat().st_size / 1024, 1),
+                    "sha256_16": sha,
                     "reason": reason,
                 })
         by_folder[fdr_name] = cnt
+
+    duplicate_groups = [
+        {"sha256_16": sha, "files": files}
+        for sha, files in hash_groups.items()
+        if len(files) > 1
+    ]
+    for grp in duplicate_groups:
+        peer_names = [f"{x['folder']}/{x['filename']}" for x in grp["files"]]
+        for x in grp["files"]:
+            flagged.append({
+                "index": x["index"],
+                "folder": x["folder"],
+                "filename": x["filename"],
+                "sha256_16": grp["sha256_16"],
+                "reason": f"duplicate_content_hash({grp['sha256_16']}; count={len(grp['files'])}; peers={peer_names})",
+            })
 
     result = {
         "total_expected": len(papers),
         "total_checked_on_disk": checked,
         "flagged_count": len(flagged),
+        "duplicate_hash_groups": len(duplicate_groups),
+        "duplicate_groups": duplicate_groups,
         "by_folder": by_folder,
         "flagged": flagged,
     }
     write_json(result, Path(args.output))
-    print(f"Success! Audit written to {args.output} (checked={checked}/{len(papers)}, flagged={len(flagged)})")
+    print(
+        f"Success! Audit written to {args.output} "
+        f"(checked={checked}/{len(papers)}, flagged={len(flagged)}, dup_hashes={len(duplicate_groups)})"
+    )
 
 
 def cmd_report(args: argparse.Namespace) -> None:
@@ -1173,9 +1303,44 @@ def _check_host(host: str, timeout: float = 5.0) -> dict[str, Any]:
     return res
 
 
+def _detect_browser_downloads() -> dict[str, str]:
+    """Read Chrome/Edge actual download.default_directory from Preferences."""
+    found: dict[str, str] = {}
+    candidates: list[tuple[str, Path]] = []
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        candidates = [
+            ("chrome", local / "Google" / "Chrome" / "User Data" / "Default" / "Preferences"),
+            ("edge", local / "Microsoft" / "Edge" / "User Data" / "Default" / "Preferences"),
+        ]
+    elif sys.platform == "darwin":
+        home = Path.home()
+        candidates = [
+            ("chrome", home / "Library/Application Support/Google/Chrome/Default/Preferences"),
+            ("edge", home / "Library/Application Support/Microsoft Edge/Default/Preferences"),
+        ]
+    else:
+        home = Path.home()
+        candidates = [
+            ("chrome", home / ".config/google-chrome/Default/Preferences"),
+            ("chromium", home / ".config/chromium/Default/Preferences"),
+        ]
+    for name, pref in candidates:
+        if pref.exists():
+            try:
+                data = json.loads(pref.read_text(encoding="utf-8", errors="ignore"))
+                dl_dir = (data.get("download") or {}).get("default_directory")
+                if dl_dir:
+                    found[name] = str(dl_dir)
+            except Exception:
+                pass
+    return found
+
+
 def cmd_diagnose(args: argparse.Namespace) -> None:
     report: dict[str, Any] = {
         "proxy": _detect_system_proxy(),
+        "browser_downloads": _detect_browser_downloads(),
         "public_ip": {},
         "hosts": [],
         "recommendations": [],
@@ -1230,6 +1395,8 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
     print("=== Campus Paper Downloader Network Diagnostics ===")
     print(f"Public IP: {ip_info.get('query', '?')} | {ip_info.get('country', '?')} | ISP/Org: {isp_str.strip() or '?'}")
     print(f"Proxy detected: win_enabled={report['proxy']['windows_registry'].get('ProxyEnable', 0)} env={list(report['proxy']['env'].keys())}")
+    if report["browser_downloads"]:
+        print(f"Browser download dirs: {report['browser_downloads']}")
     for h in report["hosts"]:
         st = f"OK ({h['tcp_ms']}ms)" if h["tcp_443_ok"] else f"FAIL ({h['error']})"
         print(f"  {h['host']:26s} | IPv4={h['ipv4'][:2]} | IPv6_cnt={len(h['ipv6'])} | TCP443={st}")

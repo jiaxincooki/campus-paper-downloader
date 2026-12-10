@@ -55,6 +55,14 @@ with a clean campus-network pipeline:
      strictly capped at **10 articles per 15–18 minute window**.
    - **SAGE China Mirror (`sage.cnpereading.com`, e.g. *POM*)**: resolve button-triggered
      `GET /website/journal/download?articleId={id}` instead of HTML `/doi/pdf/`.
+   - **Chinese Official Journal OA Portals** (Magtech `downloadArticleFile.do`,
+     AllJournals `/article/pdf/`, SciEngine/university `/cn/article/pdf/preview/`):
+     probe 1 article per journal first using direct Python (`ProxyHandler({})` +
+     TLS 1.2 / `OP_LEGACY_SERVER_CONNECT`, falling back to Windows native
+     `curl.exe` Schannel on OpenSSL 3 EOF resets); run 1 polite worker pool per
+     independent journal domain concurrently, stop any portal immediately on
+     slider/guard scripts (`/_guard/html.js`), and route only slider-gated or
+     failed entries to CNKI.
    - **CNKI (中国知网, `kns.cnki.net`)**: screen abstracts first on `kns.cnki.net`,
      then use **staggered multi-tab navigation** (3–4 background tabs, groups of 4,
      `1.5s–2.2s` spacing) opening each article `abstract` page and triggering
@@ -241,14 +249,65 @@ on any new machine:
      (`select_page(bringToFront=True)`) and ask the user to click **Allow (允许)**
      once, or hand off the foreground **Manual Console Mode** snippet.
 
-### Step 4: Execute Publisher Playbooks (Different Publishers in Parallel, Same Publisher Gently Paced)
+### Step 4: Execute Publisher Playbooks (Cross-Source Parallelism & Subagent Boundaries)
 **Fail-Fast & Transparent Escalation Rule**: Wrap every browser `fetch()` in an
-`AbortController` timeout (`15–25s` per article, `45s` per ZIP). Never burn
-multiple 3-minute MCP timeouts silently — if any tab hits an LNA prompt,
-Cloudflare challenge, `403`/`204`, or MCP disconnect, **stop immediately and
-report the exact cause & options to the user**. Never hand-type DOIs or
-arnumbers into scripts; always generate queues programmatically from
-`papers.json`, `ieee_arnumbers.json`, or `/queue`.
+`AbortController` timeout (`15–25s` per article, `45s` per ZIP) and every Python
+stream read in a real **wall-clock deadline** (so bandwidth-throttled servers
+never hang a worker). Never burn multiple 3-minute MCP timeouts silently — if
+any tab hits an LNA prompt, Cloudflare challenge, `403`/`204`, or MCP disconnect,
+**stop immediately and report the exact cause & options to the user**. Never
+hand-type DOIs or arnumbers into scripts; always generate queues programmatically
+from `papers.json`, `ieee_arnumbers.json`, or `/queue`.
+
+**Streaming Producer-Consumer Parallelism & Subagent Rules (边下边检流水线)**:
+- **Producer Track — Run disjoint download sources simultaneously**:
+  - Different publisher domains and independent channels do NOT share rate-limit
+    buckets. Run pure-HTTP Python workers (e.g., Springer direct + multiple
+    Chinese official journal websites, 1 polite pool per domain) in parallel
+    **at the same time** as Chrome MCP browser downloads (e.g., CNKI for
+    slider-gated journals, or Elsevier/T&F/Wiley tabs).
+  - If a paper exists on both a CAPTCHA-free but bandwidth-throttled official
+    journal website (e.g., `80–120 KB/s`) and campus CNKI (`5 MB/s`), split
+    disjoint slices of the queue across both channels simultaneously (both write
+    atomically via `.part` -> `os.replace` and skip already-saved files).
+  - **Single Chrome MCP Owner Rule (CRITICAL)**: **NEVER** let multiple
+    subagents control the same `chrome-devtools` MCP browser simultaneously —
+    they fight over `select_page` focus and stack requests onto the same
+    CNKI/Elsevier/IEEE IP quota and CAPTCHA counter. Keep all Chrome MCP tabs
+    owned by **one** coordinator while non-browser HTTP/Python/OpenAlex tasks or
+    `flash` subagents run concurrently beside it.
+- **Consumer Track — Mandatory Independent QA Auditor Subagent (Zero-Defect Isolation + Zero-Wait Streaming)**:
+  - **Fast path (20–50ms/PDF in Python)**: Run `PDFVerifier.verify_bytes`
+    (`pypdf` + `PyMuPDF`) immediately as each file arrives. For Chinese papers,
+    **strictly check Page-1 metadata zone (above `1 引言` / `0 前言`) with BOTH
+    title coverage AND mandatory author match (NEVER auto-pass `auth=0` when
+    authors are known — narrow subfields like FJSP share heavy title vocabulary!)**,
+    and check SHA-256 duplicate hashes across saved files in `audit`.
+  - **MANDATORY Independent `Model: "flash"` QA Auditor Subagent (ALL batch sizes — no skipping!)**:
+    Never let the downloading coordinator solely self-certify its own output
+    (self-review easily misses `ok(..., auth=0)` loopholes or subtle parameter
+    bugs). On **every** download task (small or large), launch **1 persistent
+    `Model: "flash"` subagent** (`Role: "Independent PDF QA Auditor"`) **in
+    parallel with the very first download step** (so its 5–10s cold-start is
+    completely hidden behind network download time), and feed newly landed
+    files/batches to it continuously via `send_message`:
+    1. **Audit raw verification metrics & script parameters**: Never trust a bare
+       `ok` flag — inspect per-file `p1_bg`, `lcs`, `auth`, `pages` (vs checklist
+       page range), `size_kb`, and `sha256` duplicates, and verify the parser/rules
+       did not mis-split authors or silently waive anomalies.
+    2. **Personally inspect every disputed, borderline, or scanned PDF**: For any
+       `auth=0`, missing-author entry, borderline score, page-count mismatch, or
+       scanned/Founder-font PDF, render Page 1 via PyMuPDF and visually inspect
+       the image (and read raw Page-1 text) to confirm title, authors, journal,
+       and year firsthand.
+    3. **Independent sign-off gate**: Do NOT package/ZIP or declare completion
+       until the QA Auditor independently signs off `0 unverified / 0 disputed /
+       0 duplicate SHA-256`. (For very large multi-journal runs with heavy 404s,
+       optionally add a second `Model: "flash"` subagent `Role: "Missing & 404
+       Investigator"`.)
+  - Also use parallel `Model: "flash"` subagents for independent non-browser
+    pipelines (OpenAlex OA lookup, Crossref/DOI resolution, final full-disk
+    audit, Word annotation, and ZIP packaging).
 
 Follow `references/publisher_playbooks.md` for exact JS templates:
 - **Taylor & Francis (`10.1080/*`)**: Run 1–2 polite workers against
@@ -296,6 +355,12 @@ Follow `references/publisher_playbooks.md` for exact JS templates:
   as unavailable.
 
 ### Step 5: Full 3-Page Audit, Reports & Delivery
+**Non-Blocking Audit & Reporting Offload**: Always offload non-blocking side
+work—such as 3-page PDF audits, PyMuPDF page-1 rendering & visual verification
+of scanned/Founder-font PDFs, and diagnosing 404/missing/duplicate entries or
+preparing summary reports—to parallel `Model: "flash"` subagents so the main
+coordinator never stalls or blocks the active download pipeline.
+
 1. Run `campus_dl.py audit` across all target folders to verify every PDF on
    disk. Inspect any flagged file manually:
    - Legitimate 2–3 page Research Notes / Short Communications (`too_few_pages:2|3`)
@@ -347,6 +412,7 @@ stdout:
 | **Springer Nature** (`10.1007/*`) | No strict throttle observed across **228/228** | Python campus-direct (or Chrome) 2 workers on `/content/pdf/{doi}.pdf` at `0.5s` delay |
 | **Wiley Online Library** (`10.1002/*`) | Initial Cloudflare check per session, then smooth across 30/30 | Serial `/doi/pdfdirect/{doi}?download=true` at `0.9s–1.0s` delay |
 | **SAGE China Mirror** (`sage.cnpereading.com`) | `/doi/pdf/` returns HTML shell; button triggers `articleId` endpoint | Capture `/website/journal/download?articleId=...` from article page (`1.0s` delay) |
+| **Chinese Official Journal OA Portals** (Magtech / AllJournals / SciEngine) | Free direct OA PDF on most engineering/management journals; legacy IIS servers may trigger OpenSSL 3 `UNEXPECTED_EOF_WHILE_READING`; some portals throttle per-IP bandwidth (`~80–120 KB/s`, e.g., CIMS); iJournals (`jcta`) may gate PDF with `/_guard/html.js` slider | Direct Python (`ProxyHandler({})` + `TLSv1.2`/`OP_LEGACY_SERVER_CONNECT`) + native `curl.exe` Schannel fallback; 1–5 workers/domain with wall-clock stream deadline; stop immediately on slider guard and route blocked/failed items to CNKI in parallel |
 | **CNKI (中国知网)** (`kns.cnki.net`) | `bar.cnki.net` blocks CORS & empty `Referer`; single-tab multi-`<iframe>` silently dropped by Chrome; puzzle CAPTCHA every **~18–25 papers**; campus session (`c_m_expire`) expires **~20 min** | 3–4 background tabs staggered navigation to `abstract` -> same-tab `#pdfDown` (`1.5s–2.2s`, groups of 4); foreground 1 tab for user puzzle slide; `PyMuPDF` + visual check for early Founder/scanned PDFs |
 
 ## Common Mistakes
@@ -397,10 +463,25 @@ stdout:
     Never burn repeated 3-minute timeouts or loop on 403/Cloudflare errors without
     telling the user. Fail fast (15–45s `AbortController`), state the exact error
     and concrete next options immediately.
-11. **CNKI single-tab `<iframe>` downloads & misjudging early Chinese PDFs**:
+11. **CNKI single-tab `<iframe>` downloads, custom Chrome download paths & misjudging early Chinese PDFs**:
     Triggering multiple CNKI downloads from one tab hits Chrome's silent
     multi-download protection even though network logs show HTTP 200 PDFs — always
     navigate each tab to the article's `abstract` page before same-tab `#pdfDown`
-    redirect. For 2010–2018 CNKI PDFs with Founder custom CMap fonts that `pypdf`
-    garbles, verify via `--with pymupdf`, and visually check page 1 of pure scanned
-    PDFs instead of deleting them as corrupt.
+    redirect. Before collecting CNKI files, read Chrome's actual
+    `download.default_directory` from `Preferences` (reported by `campus_dl.py diagnose`)
+    rather than assuming `~/Downloads`. For 2010–2018 CNKI PDFs with Founder
+    custom CMap fonts that `pypdf` garbles, verify via `--with pymupdf`, and
+    visually check page 1 of pure scanned PDFs instead of deleting them as corrupt.
+    **Never allow `auth=0` to auto-pass Chinese PDFs** (even if title bigrams are
+    high across 3 pages): papers in tight subfields (e.g. FJSP) share extensive
+    vocabulary and cross-cite each other; always enforce Page-1 metadata-zone
+    author matching + SHA-256 cross-file duplicate auditing.
+12. **Subagent Chrome MCP contention & missing TLS/wall-clock handling on Chinese portals**:
+    Never spawn multiple subagents sharing the same Chrome DevTools MCP browser
+    (causes `select_page` races and double-hits CNKI/Elsevier/IEEE rate limits);
+    keep Chrome MCP single-owner and run independent HTTP/Python/OpenAlex channels
+    in parallel instead. For Chinese official portals, bypass overseas proxies
+    (`ProxyHandler({})`), enforce TLS 1.2 + `OP_LEGACY_SERVER_CONNECT` (with
+    Windows `curl.exe` Schannel fallback on OpenSSL 3 EOF errors), sanitize
+    Founder PUA chars (`\ue000–\uf8ff`) out of filenames/URLs, and enforce a
+    wall-clock streaming deadline so slow servers never hang a worker.
