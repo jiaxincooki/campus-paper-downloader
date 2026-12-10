@@ -2,16 +2,18 @@
 name: campus-paper-downloader
 description: >-
   Batch-download authentic academic PDFs on a campus network from task lists
-  (.docx, .csv, .xlsx, or DOI lists) using the user's real Chrome session via
-  Chrome DevTools MCP, publisher bulk/direct endpoints (Elsevier ScienceDirect
-  official pdf-token + sdfe/pdf/download ZIP, Taylor & Francis /doi/pdf/,
-  Springer Nature /content/pdf/, Wiley /doi/pdfdirect/, IEEE Xplore two-step
-  stamp.jsp + iframe, SAGE China mirror), strict local first-3-page content
-  verification (pypdf title + ASCII-folded author check), and polite
-  rate-limit/quota scheduling. Includes preflight campus IP, DNS/QUIC, and
-  proxy split-routing checks (v2rayN/Clash DIRECT rules). Use whenever the user
-  asks to bulk-download papers from a checklist, DOI list, or Word/Excel task
-  file under campus network or university library access.
+  (.docx, .csv, .xlsx, or DOI lists) or CNKI (中国知网) search tasks using the
+  user's real Chrome session via Chrome DevTools MCP, publisher bulk/direct
+  endpoints (Elsevier ScienceDirect official pdf-token + sdfe/pdf/download ZIP,
+  Taylor & Francis /doi/pdf/, Springer Nature /content/pdf/, Wiley
+  /doi/pdfdirect/, IEEE Xplore two-step stamp.jsp + iframe, SAGE China mirror,
+  and CNKI staggered multi-tab same-page #pdfDown navigation), strict local
+  first-3-page content verification (pypdf + PyMuPDF CJK fallback + ASCII-folded
+  author check), and polite rate-limit/quota scheduling. Includes preflight
+  campus IP, DNS/QUIC, and proxy split-routing checks (v2rayN/Clash DIRECT
+  rules). Use whenever the user asks to bulk-download English or Chinese CNKI
+  papers from a checklist, DOI list, or Word/Excel task file under campus
+  network or university library access.
 ---
 
 # Campus Paper Downloader
@@ -53,13 +55,23 @@ with a clean campus-network pipeline:
      strictly capped at **10 articles per 15–18 minute window**.
    - **SAGE China Mirror (`sage.cnpereading.com`, e.g. *POM*)**: resolve button-triggered
      `GET /website/journal/download?articleId={id}` instead of HTML `/doi/pdf/`.
+   - **CNKI (中国知网, `kns.cnki.net`)**: screen abstracts first on `kns.cnki.net`,
+     then use **staggered multi-tab navigation** (3–4 background tabs, groups of 4,
+     `1.5s–2.2s` spacing) opening each article `abstract` page and triggering
+     same-tab `window.location.href = #pdfDown.href` (preserves `Referer`, avoids
+     `bar.cnki.net` CORS block and Chrome's single-tab multi-download silent block);
+     pause on puzzle CAPTCHA (~every 18–25 papers) or `c_m_expire` (~20 min) and
+     verify collected PDFs with `pypdf` + `PyMuPDF` fallback (+ visual page-1 check
+     for pure scanned 2010–2011 PDFs).
    - **Unsubscribed publishers (e.g., INFORMS when not held by the library)**:
      verify institutional subscription once, optionally check open author copies
      via `openalex`, otherwise annotate cleanly as unavailable.
 4. **Local strict 3-page PDF verification receiver (`127.0.0.1`)** — every single
-   PDF or ZIP is verified with `pypdf` across pages 1–3 (PDF magic header, page
-   count, title keyword match, ASCII-folded author surname match, best-score
-   matching inside multi-PDF ZIPs) before atomic rename into the target folder.
+   PDF or ZIP is verified with `pypdf` (plus automatic `PyMuPDF` fallback for
+   Chinese/CJK Founder-font PDFs when run with `--with pymupdf`) across pages 1–3
+   (PDF magic header, page count, title keyword/CJK coverage, ASCII-folded author
+   surname match, best-score matching inside multi-PDF ZIPs) before atomic rename
+   into the target folder.
 
 ## Prerequisites & Dependencies
 
@@ -267,6 +279,16 @@ Follow `references/publisher_playbooks.md` for exact JS templates:
   on `/?denied=` (missing iframe) and schedule an 18-minute cooldown timer.
 - **SAGE China Mirror (`sage.cnpereading.com`)**: Click/intercept the `PDF`
   button's `GET /website/journal/download?articleId={id}` call rather than `/doi/pdf/`.
+- **CNKI (中国知网, `kns.cnki.net`)**: Never use cross-subdomain `fetch()` on
+  `bar.cnki.net` (CORS blocked), never open `bar.cnki.net` without `Referer`
+  ("来源应用不正确"), and never queue multiple hidden `<iframe>` downloads on one
+  tab (Chrome silently drops files after #1 despite HTTP 200). Instead, screen
+  abstracts on `kns.cnki.net` first, stagger 3–4 background tabs navigating to
+  each `abstract` page (`1.5s–2.2s` gap, groups of 4), trigger same-tab
+  `window.location.href = #pdfDown.href`, bring 1 tab to foreground on puzzle
+  CAPTCHA (~18–25 papers) or click "IP自动登录" on `c_m_expire` (~20 min), then
+  collect from Chrome Downloads, verify with `pypdf` + `PyMuPDF` (visual page-1
+  check for pure scanned PDFs), and clean raw Downloads files.
 - **Unsubscribed Publishers**: Verify on 1 article + university library catalog;
   do not retry 403 paywall pages. Optionally run a single polite OpenAlex OA
   lookup for legitimate institutional-repository / arXiv author copies (verified
@@ -325,6 +347,7 @@ stdout:
 | **Springer Nature** (`10.1007/*`) | No strict throttle observed across **228/228** | Python campus-direct (or Chrome) 2 workers on `/content/pdf/{doi}.pdf` at `0.5s` delay |
 | **Wiley Online Library** (`10.1002/*`) | Initial Cloudflare check per session, then smooth across 30/30 | Serial `/doi/pdfdirect/{doi}?download=true` at `0.9s–1.0s` delay |
 | **SAGE China Mirror** (`sage.cnpereading.com`) | `/doi/pdf/` returns HTML shell; button triggers `articleId` endpoint | Capture `/website/journal/download?articleId=...` from article page (`1.0s` delay) |
+| **CNKI (中国知网)** (`kns.cnki.net`) | `bar.cnki.net` blocks CORS & empty `Referer`; single-tab multi-`<iframe>` silently dropped by Chrome; puzzle CAPTCHA every **~18–25 papers**; campus session (`c_m_expire`) expires **~20 min** | 3–4 background tabs staggered navigation to `abstract` -> same-tab `#pdfDown` (`1.5s–2.2s`, groups of 4); foreground 1 tab for user puzzle slide; `PyMuPDF` + visual check for early Founder/scanned PDFs |
 
 ## Common Mistakes
 
@@ -374,3 +397,10 @@ stdout:
     Never burn repeated 3-minute timeouts or loop on 403/Cloudflare errors without
     telling the user. Fail fast (15–45s `AbortController`), state the exact error
     and concrete next options immediately.
+11. **CNKI single-tab `<iframe>` downloads & misjudging early Chinese PDFs**:
+    Triggering multiple CNKI downloads from one tab hits Chrome's silent
+    multi-download protection even though network logs show HTTP 200 PDFs — always
+    navigate each tab to the article's `abstract` page before same-tab `#pdfDown`
+    redirect. For 2010–2018 CNKI PDFs with Founder custom CMap fonts that `pypdf`
+    garbles, verify via `--with pymupdf`, and visually check page 1 of pure scanned
+    PDFs instead of deleting them as corrupt.

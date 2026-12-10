@@ -86,9 +86,13 @@ ieee.org
 wiley.com
 sagepub.com
 cnpereading.com
+cnki.net
 ```
 *(Optional if your university subscribes to these too: `proquest.com`,
-`ebscohost.com`, plus your own university domain `*.edu.cn`.)*
+`ebscohost.com`, plus your own university domain `*.edu.cn`. Note: `cnki.net`
+usually matches `geosite:cn` automatically in Whitelist mode, but adding it
+explicitly guarantees campus-IP direct routing even under Global/custom proxy
+configs.)*
 
 ---
 
@@ -116,6 +120,7 @@ cnpereading.com
      domain:wiley.com
      domain:sagepub.com
      domain:cnpereading.com
+     domain:cnki.net
      ```
 4. Move this rule **above** default proxy rules (do NOT modify `geosite:google`
    or your proxy nodes), click **确定 (OK)**, and reload core (`重启服务`).
@@ -150,6 +155,7 @@ prepend-rules:
   - DOMAIN-SUFFIX,wiley.com,DIRECT
   - DOMAIN-SUFFIX,sagepub.com,DIRECT
   - DOMAIN-SUFFIX,cnpereading.com,DIRECT
+  - DOMAIN-SUFFIX,cnki.net,DIRECT
 ```
 
 ---

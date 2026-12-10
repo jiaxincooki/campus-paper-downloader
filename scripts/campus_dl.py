@@ -87,6 +87,8 @@ def extract_doi(text: str) -> str:
 
 def publisher_from_doi(doi: str) -> str:
     d = (doi or "").lower()
+    if "cnki" in d:
+        return "cnki"
     if d.startswith("10.1016/"):
         return "elsevier"
     if d.startswith("10.1080/"):
@@ -609,8 +611,51 @@ class PDFVerifier:
         return npages, re.sub(r"-\s+", "", fold_ascii(txt))
 
     @staticmethod
+    def _extract_first_pages_pymupdf(pdf_bytes: bytes, max_pages: int = 3) -> tuple[int, str] | None:
+        try:
+            import pymupdf  # type: ignore
+        except ImportError:
+            return None
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            npages = len(doc)
+            txt = " ".join((doc[i].get_text() or "") for i in range(min(max_pages, npages)))
+            return npages, re.sub(r"-\s+", "", fold_ascii(txt))
+        finally:
+            doc.close()
+
+    @staticmethod
     def score_text(low_text: str, paper: dict[str, Any]) -> tuple[bool, float, str]:
         title = paper.get("title") or ""
+        cjk_title = [ch for ch in title if "\u4e00" <= ch <= "\u9fff"]
+        if len(cjk_title) >= 4:
+            compact = re.sub(r"[\W_]+", "", low_text, flags=re.UNICODE)
+            cjk_in_text = sum(1 for ch in compact if "\u4e00" <= ch <= "\u9fff")
+            if cjk_in_text < 15:
+                return False, 0.0, "cjk_no_text_needs_pymupdf_or_visual"
+            cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", title)
+            bigrams = [run[i : i + 2] for run in cjk_runs for i in range(len(run) - 1)]
+            if bigrams:
+                matched_bg = sum(1 for bg in bigrams if bg in compact)
+                bg_ratio = matched_bg / len(bigrams)
+                bg_detail = f"bg={matched_bg}/{len(bigrams)}"
+            else:
+                matched_ch = sum(1 for ch in cjk_title if ch in compact)
+                bg_ratio = matched_ch / len(cjk_title)
+                bg_detail = f"cjk={matched_ch}/{len(cjk_title)}"
+            cjk_authors = [
+                re.sub(r"[\W_]+", "", a.strip(), flags=re.UNICODE)
+                for a in re.split(r"[;；,，、]+", paper.get("authors") or "")
+                if a.strip()
+            ]
+            cjk_authors = [a for a in cjk_authors if len(a) >= 2]
+            matched_auth = sum(1 for a in cjk_authors if a in compact)
+            auth_ratio = matched_auth / len(cjk_authors) if cjk_authors else 1.0
+            ok = (bg_ratio >= 0.45 and (not cjk_authors or matched_auth > 0)) or (bg_ratio >= 0.65 and len(bigrams) >= 4)
+            score = auth_ratio * 2.0 + bg_ratio * 3.0
+            detail = f"{bg_detail},auth={matched_auth}/{len(cjk_authors)}"
+            return ok, score, detail
+
         if not title or len(low_text.strip()) < 80:
             return True, 1.0, "ok(minimal_metadata_or_scanned)"
 
@@ -648,8 +693,22 @@ class PDFVerifier:
             ):
                 return False, npages, "paywall_stub"
             ok, _, detail = cls.score_text(low, paper)
+            if not ok and any("\u4e00" <= ch <= "\u9fff" for ch in (paper.get("title") or "")):
+                mu = cls._extract_first_pages_pymupdf(data, max_pages=3)
+                if mu is not None:
+                    npages, low_mu = mu
+                    ok2, _, detail2 = cls.score_text(low_mu, paper)
+                    if ok2:
+                        return True, npages, f"ok_pymupdf({detail2})"
+                    detail = f"pymupdf:{detail2}"
             return ok, npages, f"{'ok' if ok else 'mismatch'}({detail})"
         except Exception as e:
+            mu = cls._extract_first_pages_pymupdf(data, max_pages=3)
+            if mu is not None:
+                npages, low_mu = mu
+                if npages >= min_pages:
+                    ok2, _, detail2 = cls.score_text(low_mu, paper)
+                    return ok2, npages, f"{'ok_pymupdf' if ok2 else 'mismatch_pymupdf'}({detail2})"
             return False, 0, f"pypdf_err:{type(e).__name__}"
 
     @classmethod

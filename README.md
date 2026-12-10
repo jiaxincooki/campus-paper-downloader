@@ -33,6 +33,7 @@ campus-paper-downloader/
 | **Wiley Online Library** (`10.1002/*`) | `GET /doi/pdfdirect/{doi}?download=true` | 串行，间隔 **`0.9s–1.0s`** | 首次访问标签页过一次 Cloudflare 验证后即可稳定下载（实测 30/30 全过） |
 | **SAGE 中国镜像** (`sage.cnpereading.com`，如早期 *POM*) | 点击页面 `PDF` 按钮捕获 `GET /website/journal/download?articleId={ID}` | 串行，间隔 **`1.0s`** | `/doi/pdf/{doi}` 返回约 230KB 的 Next.js 网页壳，真实 PDF 需从按钮请求获取 `articleId` 下载 |
 | **INFORMS** (`10.1287/*`) | `GET /doi/pdf/{doi}?download=true` | 先测 **1 篇** | 较多国内高校未直订 INFORMS（或仅在 ProQuest/EBSCO 聚合库收录），若返回 `403` 请勿循环重试 |
+| **中国知网 CNKI** (`kns.cnki.net`) | 3–4 个后台标签页逐篇打开 `abstract` 详情页 → 同页跳转 `#pdfDown`（保留 `Referer`）→ 从浏览器下载目录收割校验 | 每组 **4 篇**，间隔 **`1.5s–2.2s`** | 跨子域 `bar.cnki.net` 受 CORS 拦截，空来源报“来源应用不正确”，单页连下触发 Chrome 多文件保护静默丢文件；连续 **~18–25 篇**弹一次拼图校验（切 1 页到前台人工划一下即自动落盘）；约 **20 分钟**校园网会话过期（`c_m_expire`）点一次“IP自动登录”恢复；早期方正字体用 **`PyMuPDF`** 校验，纯扫描版人工视觉核验首页 |
 
 ---
 
@@ -95,7 +96,7 @@ uv run --with certifi python campus-paper-downloader/scripts/campus_dl.py diagno
 ```text
 sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com,
 tandfonline.com, taylorfrancis.com, informs.org, doi.org,
-springer.com, springernature.com, ieee.org, wiley.com, sagepub.com, cnpereading.com
+springer.com, springernature.com, ieee.org, wiley.com, sagepub.com, cnpereading.com, cnki.net
 ```
 
 ### 第 2 步：解析清单并解析 Elsevier PII / IEEE 编号
@@ -175,3 +176,4 @@ uv run python campus-paper-downloader/scripts/campus_dl.py annotate-docx \
 - **新版 Chrome（142+）为什么脚本一直转圈没反应？** 公开 HTTPS 网页向 `http://127.0.0.1:18999` 发送请求时，新版 Chrome 会弹出「允许该网站查找并连接到本地网络上的任何设备」权限提示；若标签页在后台会静默挂起直到超时。v1.4 起 `campus_dl.py serve` 已升级为多线程防阻塞服务器（`ThreadingHTTPServer` + 30 秒超时），且 AI 在批量运行前会先做 5 秒 `/ping` 探测，一旦发现挂起立即把标签页切到前台请你点一次**允许**（或切到前台 `F12 -> Console` 一键运行）。
 - **ScienceDirect 显示了本校名称，但首包打包下载仍返回 `HTTP 403` 怎么办？** 切忌循环硬刷！新开的后台标签页偶发缺少有效下载会话 Cookie，在 Chrome 前台打开 ScienceDirect 页面随便手动点一次 PDF 下载刷新会话后，官方批量 ZIP 接口往往会立刻恢复 `200`；若响应正文明确含 `CPE00001` 则属于突发冷却，静置约 18 分钟即可。
 - **通过 AI 的 Chrome MCP 下载大包 ZIP 为什么会断连？** `chrome-devtools` MCP 对单次 `evaluate_script` 返回值有 JSON-RPC 帧长度上限，15～25 篇的 ScienceDirect 大 ZIP 直接内联 base64 返回会导致 MCP 断连。大 ZIP 必须走本机 `127.0.0.1:18999` 多线程接收器（若 MCP 断开，直接用上方**方式二的前台 Console 一键脚本**，1 分钟即可无缝接管跑完）。
+- **中国知网（CNKI）下载为什么不能用单页批量脚本，且早期中文 PDF 为什么偶发校验不通过？** 知网下载网关 `bar.cnki.net` 受 CORS 与 `Referer` 校验限制，在同一页面连续触发多个下载会被 Chrome 内置“多文件下载保护”静默拦截（即便网络全是 HTTP 200 PDF）。v1.5 起已内置知网最优方案：3–4 个后台标签页错峰逐篇打开详情页并同页跳转 `#pdfDown`（每组 4 篇、间隔 1.5–2.2s），每 18–25 篇弹拼图校验时切前台轻划一次即可；对 2010–2018 年方正自定义字体的早期知网 PDF，`campus_dl.py` 已支持配合 `--with pymupdf` 自动回退 `PyMuPDF` 核验（纯扫描版则渲染首页视觉复核，切勿误删）。

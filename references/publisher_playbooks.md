@@ -57,6 +57,7 @@ listening on `http://127.0.0.1:18999`.
 | **IEEE Xplore** (`10.1109/*`) | **2-step**: `GET /stamp/stamp.jsp?tp=&arnumber={arn}` -> parse `<iframe src>` -> fetch PDF | Serial, `3.0s–3.5s` gap, **max 10 articles/window** | **Strict window quota (~10 articles per 15–18 min)**. Article #11 redirects to `/document/{arn}/?denied=` (`no_iframe`); skipping `stamp.jsp` (bare `&ref=`) quickly hits `<APM_DO_NOT_TOUCH>` challenge. Cooling ~18 min between batches cleanly completes 56/56 |
 | **SAGE China Mirror** (`sage.cnpereading.com`, e.g. *POM*) | Click `PDF` button or capture `GET /website/journal/download?articleId={id}` | Serial, `1.0s` gap | `/doi/pdf/{doi}` returns a ~230KB HTML SPA shell; real PDF comes from `/website/journal/download?articleId=...` |
 | **INFORMS** (`10.1287/*`) | `GET /doi/pdf/{doi}?download=true` | Test **1** article first | Many institutions do not subscribe directly (`403`). Check library catalog / OpenAlex OA once; otherwise mark unavailable |
+| **CNKI (中国知网)** (`kns.cnki.net`) | Staggered multi-tab navigation: open `abstract` page -> same-tab `window.location.href = #pdfDown.href` (preserves `Referer`) -> collect from Chrome Downloads | 3–4 background tabs, groups of 4, `1.5s–2.2s` gap | Cross-subdomain `bar.cnki.net` blocks `fetch()` CORS; empty `Referer` returns "来源应用不正确"; single-tab hidden `<iframe>` batch triggers Chrome's multi-download silent block! Puzzle CAPTCHA every **~18–25 articles** (bring 1 tab to foreground for user slide); campus IP session (`c_m_expire`) expires after **~20 min** (click "IP自动登录"). Verify early 2010–2018 Founder-font PDFs with **`PyMuPDF`** and pure scanned PDFs visually on page 1 |
 
 ---
 
@@ -415,7 +416,33 @@ async () => {
 
 ---
 
-## 8. Extending to Other Subscribed Publishers
+## 8. China National Knowledge Infrastructure (CNKI / 中国知网)
+
+CNKI (`https://kns.cnki.net`) behaves fundamentally differently from Western publisher portals. Four verified browser/server defenses must be respected:
+
+1. **Cross-subdomain CORS block**: Article detail pages live on `kns.cnki.net`, while PDF streams are served through `bar.cnki.net` -> `docdown.cnki.net`. Frontend `fetch()` from `kns.cnki.net` fails immediately with `TypeError: Failed to fetch`.
+2. **Strict `Referer` check**: Opening `https://bar.cnki.net/bar/download/order?id=...` directly in a fresh/blank tab returns `"来源应用不正确"`. The request MUST originate from the article's `kns.cnki.net/kcms2/article/abstract?...` page.
+3. **Popup blocker on `target="_blank"`**: Programmatically clicking `#pdfDown` (which has `target="_blank"`) from a background tab is blocked by Chrome's popup blocker.
+4. **Chrome Multiple Automatic Downloads Protection (CRITICAL)**: Injecting multiple hidden `<iframe>` elements on ONE `kns.cnki.net` tab causes CNKI to return HTTP 200 `application/pdf` for all of them, **yet Chrome silently drops every file after the first** with zero visible error!
+
+### Verified CNKI Workflow (65/65 Verified Across Reviews + FJSP)
+
+1. **Screen abstracts BEFORE downloading PDFs**: On `kns.cnki.net` search results, first fetch each candidate's detail page (same-origin `fetch()` on `kns.cnki.net` works cleanly for HTML metadata: title, authors, journal, citations, keywords, abstract) to eliminate irrelevant papers and minimize download count.
+2. **Staggered multi-tab same-page navigation (resets Chrome's per-page download counter + preserves `Referer`)**:
+   - Maintain 3–4 background Chrome tabs (`background: true`), processing in groups of **4 papers** with **`1.5s–2.2s`** spacing.
+   - Navigate each tab to the paper's `https://kns.cnki.net/kcms2/article/abstract?...` URL (each fresh navigation resets Chrome's per-tab automatic-download counter).
+   - Extract `#pdfDown` (`a#pdfDown` / `a[name="pdfDown"]`) `href` and trigger **same-tab navigation** (`window.location.href = pdfHref`). Chrome preserves the `kns.cnki.net` `Referer` and saves the authentic PDF directly into Chrome's default Downloads directory.
+3. **Handle two normal interruptions cleanly**:
+   - **Puzzle CAPTCHA (~every 18–25 downloads)**: If a tab redirects to CNKI's puzzle verification page (`verify` / `拼图校验`), **STOP immediately**, close any duplicate challenge tabs, and bring **1** challenge tab to the foreground (`bringToFront: true`) for the user to drag the puzzle piece once. As soon as the user completes it, that article downloads automatically and the remaining queue can resume.
+   - **Campus IP session timeout (`c_m_expire`, ~20 minutes)**: If a tab redirects to CNKI's login/session-expired page, click the campus **"IP自动登录"** button (or ask the user to refresh login once) to restore institutional downloads seamlessly.
+4. **Local collection, CJK verification (`pypdf` + `PyMuPDF` + visual check), and cleanup**:
+   - Match newly downloaded PDFs from Chrome's Downloads folder against paper metadata by normalized CJK title, copy/rename to `seq_[Journal_Year]_Title_FirstAuthor.pdf` inside the isolated task folder, and clean up the raw files (and duplicate `(1)` files) from Chrome's Downloads folder.
+   - **Early 2010–2018 Founder custom-font trap**: Many older CNKI Chinese journal PDFs use custom Founder CMap encodings that extract as garbled characters in `pypdf`. Always run with `--with pymupdf` so `campus_dl.PDFVerifier` automatically falls back to `PyMuPDF` (`fitz`)!
+   - **Pure scanned / vector-outline PDFs (e.g., 2010–2011 issues)**: When page count and file size are normal (`>= 4` pages) but both `pypdf` and `PyMuPDF` extract `< 15` CJK characters, **do NOT delete as corrupt** — render page 1 to a PNG (`doc[0].get_pixmap(dpi=150).save("p1.png")`) and visually verify title/author before marking verified.
+
+---
+
+## 9. Extending to Other Subscribed Publishers
 
 Before adding another publisher:
 1. Open **1** sample DOI in a background Chrome tab under campus direct routing.
