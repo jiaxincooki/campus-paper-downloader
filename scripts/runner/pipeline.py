@@ -6,13 +6,14 @@ import argparse
 import datetime as dt
 import json
 import sys
+import threading
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import campus_dl
 from .browser import (
-    DEFAULT_DEDICATED_CDP_PORT,
+    DEFAULT_CDP_PORT,
     PlaywrightCDPClient,
     discover_cdp_endpoint,
     launch_dedicated_chrome,
@@ -214,6 +215,10 @@ def cmd_engine(args: argparse.Namespace) -> None:
     state = RunState.load_or_init(ws, papers)
     state.reconcile_disk(ws, papers)
     emitter = BatchEmitter(workspace=ws, state=state, batch_size=args.batch_size)
+    # Recover any orphan PDFs on disk whose qa_status is still 'pending' and not yet in any QA batch
+    backfilled = emitter.backfill_unemitted_pending(papers)
+    if backfilled:
+        print(f"Backfilled {backfilled} un-audited PDF(s) on disk into streaming QA queue.", flush=True)
 
     # Optional local library reuse
     lib_dirs = [Path(p) for p in (args.local_library or []) if p]
@@ -283,6 +288,8 @@ def cmd_engine(args: argparse.Namespace) -> None:
         )
         sys.exit(EXIT_BLOCKED_HUMAN)
 
+    stop_event = threading.Event()
+
     def http_runner(channel: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         if channel == "springer":
             return SpringerDirectChannel(
@@ -290,15 +297,22 @@ def cmd_engine(args: argparse.Namespace) -> None:
                 state=state,
                 emitter=emitter,
                 base_url=args.springer_base_url,
+                stop_event=stop_event,
             ).run(items)
         if channel == "cn_oa":
-            return ChineseOAPortalChannel(workspace=ws, state=state, emitter=emitter).run(items)
+            return ChineseOAPortalChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                stop_event=stop_event,
+            ).run(items)
         if channel == "openalex_oa":
             return OpenAlexOAChannel(
                 workspace=ws,
                 state=state,
                 emitter=emitter,
                 api_base=args.openalex_api_base,
+                stop_event=stop_event,
             ).run(items)
         return {"downloaded": 0, "stop_kind": "done"}
 
@@ -327,6 +341,10 @@ def cmd_engine(args: argparse.Namespace) -> None:
             return run_cnki_batch(client, items, ws, state, emitter)
         return {"downloaded": 0, "stop_kind": "done"}
 
+    def _on_resume(channel: str) -> None:
+        if browser_client is not None:
+            browser_client.reset_tab_to_origin(channel)
+
     exit_code = EXIT_OK
     try:
         scheduler = DualTrackScheduler(
@@ -340,9 +358,12 @@ def cmd_engine(args: argparse.Namespace) -> None:
             no_wait=args.no_wait,
             interactive=args.interactive,
             keep_alive_on_block=getattr(args, "keep_alive_on_block", False),
+            stop_event=stop_event,
+            on_resume_channel=_on_resume,
         )
         exit_code = scheduler.run()
     finally:
+        stop_event.set()
         if browser_client is not None:
             browser_client.close()
         # Always generate up-to-date summary reports on exit
@@ -484,15 +505,15 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
 
     p_lc = sub.add_parser(
         "launch-chrome",
-        help="Launch a dedicated Chrome debugging window (--user-data-dir) with ZERO per-connection remote-debugging popups",
+        help="Optional helper to launch Chrome with --remote-debugging-port on the standard 9222 port",
     )
     p_lc.add_argument(
         "--port",
         type=int,
-        default=DEFAULT_DEDICATED_CDP_PORT,
-        help=f"CDP debugging port (default: {DEFAULT_DEDICATED_CDP_PORT}, does not conflict with main Chrome 9222)",
+        default=DEFAULT_CDP_PORT,
+        help=f"CDP debugging port (default: {DEFAULT_CDP_PORT})",
     )
-    p_lc.add_argument("--profile-dir", default="", help="Custom non-default user-data-dir (default: %%LOCALAPPDATA%%\\CampusPaperChrome)")
+    p_lc.add_argument("--profile-dir", default="", help="Optional custom user-data-dir")
     p_lc.add_argument("--url", default="https://www.sciencedirect.com/", help="Initial URL to open")
 
     return {

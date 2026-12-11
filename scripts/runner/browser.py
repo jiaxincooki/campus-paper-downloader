@@ -1,10 +1,11 @@
-"""Chrome CDP auto-discovery, Playwright connect_over_cdp client, and 3 MiB chunked transfer."""
+"""Chrome CDP auto-discovery, Playwright connect_over_cdp client, chunked transfer, and CNKI search."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,16 @@ from typing import Any, Callable, Protocol, Sequence
 
 from .config import DEFAULT_CHUNK_BYTES
 
-DEFAULT_DEDICATED_CDP_PORT = 9223
+DEFAULT_CDP_PORT = 9222
+
+_CTX_DESTROYED_MARKERS = (
+    "execution context was destroyed",
+    "cannot find context",
+    "execution context is not available",
+    "target closed",
+    "target page, context or browser has been closed",
+    "most likely because of a navigation",
+)
 
 
 @dataclass
@@ -34,6 +44,8 @@ class BrowserFetchResult:
 class BrowserClient(Protocol):
     def ensure_tab(self, key: str, origin_url: str, background: bool = True) -> None: ...
     def bring_to_front(self, key: str) -> None: ...
+    def open_challenge_page(self, key: str, challenge_url: str) -> None: ...
+    def reset_tab_to_origin(self, key: str) -> None: ...
     def fetch_chunked(
         self,
         key: str,
@@ -73,22 +85,18 @@ def _probe_http_cdp_port(port: int, timeout: float = 1.0) -> str:
 
 def discover_cdp_endpoint(
     explicit_url: str = "",
-    probe_port: int = 9222,
+    probe_port: int = DEFAULT_CDP_PORT,
     probe_ports: Sequence[int] | None = None,
     user_data_dirs: list[Path] | None = None,
 ) -> str:
-    """Auto-discover Chrome/Edge CDP endpoint.
-
-    Prefers classic zero-popup HTTP debugging ports (9223 dedicated profile, then 9222)
-    before falling back to Chrome 136+ DevToolsActivePort (which prompts per connection).
-    """
+    """Auto-discover the user's everyday desktop Chrome/Edge CDP endpoint (9222 HTTP or Chrome 136+ DevToolsActivePort)."""
     if explicit_url:
         return explicit_url.strip()
 
     if probe_ports is not None:
         ports_to_try = [int(p) for p in probe_ports if int(p) > 0]
     elif probe_port and probe_port > 0:
-        ports_to_try = [DEFAULT_DEDICATED_CDP_PORT, int(probe_port)] if int(probe_port) != DEFAULT_DEDICATED_CDP_PORT else [int(probe_port)]
+        ports_to_try = [int(probe_port)]
     else:
         ports_to_try = []
 
@@ -112,7 +120,7 @@ def discover_cdp_endpoint(
 
 
 def find_chrome_executable() -> str:
-    """Locate desktop Chrome or Edge executable for zero-popup dedicated debugging launch."""
+    """Locate desktop Chrome or Edge executable."""
     if sys.platform == "win32":
         candidates = [
             Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
@@ -139,16 +147,12 @@ def find_chrome_executable() -> str:
 
 
 def launch_dedicated_chrome(
-    port: int = DEFAULT_DEDICATED_CDP_PORT,
+    port: int = DEFAULT_CDP_PORT,
     profile_dir: Path | None = None,
     start_url: str = "https://www.sciencedirect.com/",
     wait_seconds: float = 8.0,
 ) -> dict[str, Any]:
-    """Launch an isolated Chrome window with --remote-debugging-port & non-default --user-data-dir.
-
-    Per Chrome 136+ official behavior, non-default --user-data-dir runs cleanly alongside the
-    user's main Chrome and connects with ZERO per-connection 'Allow remote debugging?' popups.
-    """
+    """Optional helper to launch Chrome with --remote-debugging-port on an explicit profile."""
     existing = _probe_http_cdp_port(port)
     if existing:
         return {"cdp_url": existing, "port": port, "already_running": True, "profile_dir": str(profile_dir or "")}
@@ -157,19 +161,12 @@ def launch_dedicated_chrome(
     if not exe:
         raise RuntimeError("Could not locate Chrome or Edge executable on this machine.")
 
-    if profile_dir is None:
-        base = Path(os.environ.get("LOCALAPPDATA", "")) if sys.platform == "win32" else (Path.home() / ".cache")
-        profile_dir = base / "CampusPaperChrome"
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [exe, f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check"]
+    if profile_dir is not None:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        cmd.append(f"--user-data-dir={profile_dir}")
+    cmd.append(start_url)
 
-    cmd = [
-        exe,
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={profile_dir}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        start_url,
-    ]
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -184,7 +181,7 @@ def launch_dedicated_chrome(
                 "port": port,
                 "pid": proc.pid,
                 "already_running": False,
-                "profile_dir": str(profile_dir),
+                "profile_dir": str(profile_dir or ""),
             }
         time.sleep(0.25)
     raise RuntimeError(f"Chrome launched (pid={proc.pid}) but CDP port {port} did not respond within {wait_seconds}s.")
@@ -278,6 +275,11 @@ _JS_RELEASE_FETCH = """
 """
 
 
+def _is_context_destroyed_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _CTX_DESTROYED_MARKERS)
+
+
 def chunked_fetch_from_evaluator(
     eval_fn: Callable[[str, Any], Any],
     url: str,
@@ -334,8 +336,87 @@ def chunked_fetch_from_evaluator(
     )
 
 
+def chunked_fetch_with_recovery(
+    eval_fn: Callable[[str, Any], Any],
+    recover_fn: Callable[[], None],
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    timeout_ms: int = 25_000,
+    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+) -> BrowserFetchResult:
+    """Run chunked fetch with automatic 1-time recovery on Playwright context-destroyed/navigation errors."""
+    try:
+        return chunked_fetch_from_evaluator(
+            eval_fn,
+            url=url,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout_ms=timeout_ms,
+            chunk_bytes=chunk_bytes,
+        )
+    except Exception as exc:
+        if not _is_context_destroyed_error(exc):
+            return BrowserFetchResult(ok=False, status=0, url=url, error=f"eval_err:{exc}")
+        recover_fn()
+        try:
+            return chunked_fetch_from_evaluator(
+                eval_fn,
+                url=url,
+                method=method,
+                headers=headers,
+                body=body,
+                timeout_ms=timeout_ms,
+                chunk_bytes=chunk_bytes,
+            )
+        except Exception as exc2:
+            return BrowserFetchResult(ok=False, status=0, url=url, error=f"eval_retry_err:{exc2}")
+
+
+def pick_best_cnki_search_result(paper: dict[str, Any], candidates: list[dict[str, str]]) -> str:
+    """Pick the best matching CNKI abstract href from search result rows by normalized title + author overlap."""
+    target_title = "".join(re.findall(r"[\u4e00-\u9fff0-9a-zA-Z]+", (paper.get("title") or "").lower()))
+    if not target_title or not candidates:
+        return ""
+    target_authors = [
+        "".join(re.findall(r"[\u4e00-\u9fff]{2,}", part))
+        for part in re.split(r"[;；,，、/\s]+", paper.get("authors") or "")
+    ]
+    target_authors = [a for a in target_authors if len(a) >= 2]
+
+    best_score = 0.0
+    best_href = ""
+    for row in candidates:
+        href = (row.get("href") or "").strip()
+        if not href or "cnki.net" not in href.lower():
+            continue
+        r_title = "".join(re.findall(r"[\u4e00-\u9fff0-9a-zA-Z]+", (row.get("title") or "").lower()))
+        if not r_title:
+            continue
+        if r_title == target_title:
+            t_score = 1.0
+        else:
+            t_bgs = {target_title[i : i + 2] for i in range(max(1, len(target_title) - 1))}
+            r_bgs = {r_title[i : i + 2] for i in range(max(1, len(r_title) - 1))}
+            t_score = len(t_bgs & r_bgs) / max(1, len(t_bgs))
+        if t_score < 0.65:
+            continue
+        a_bonus = 0.0
+        if target_authors:
+            r_auth = row.get("authors") or ""
+            hits = sum(1 for a in target_authors if a in r_auth)
+            a_bonus = 0.35 * (hits / len(target_authors))
+        total = t_score + a_bonus
+        if total > best_score:
+            best_score = total
+            best_href = href
+    return best_href
+
+
 class PlaywrightCDPClient:
-    """Connects to the user's real desktop Chrome via Playwright CDP (never downloads Chromium)."""
+    """Connects to the user's real everyday desktop Chrome via Playwright CDP (never downloads Chromium)."""
 
     def __init__(self, cdp_url: str, chunk_bytes: int = DEFAULT_CHUNK_BYTES) -> None:
         self.cdp_url = cdp_url
@@ -344,7 +425,9 @@ class PlaywrightCDPClient:
         self._browser: Any = None
         self._context: Any = None
         self._tabs: dict[str, Any] = {}
+        self._origins: dict[str, str] = {}
         self._owned_tabs: set[str] = set()
+        self._browser_cdp: Any = None
 
     def connect(self) -> None:
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -355,7 +438,39 @@ class PlaywrightCDPClient:
             raise RuntimeError("No active browser context found on Chrome CDP endpoint.")
         self._context = self._browser.contexts[0]
 
+    def set_download_directory(self, download_dir: Path) -> bool:
+        """Temporarily redirect Chrome downloads into workspace via CDP (zero C-drive writes)."""
+        download_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if self._browser_cdp is None:
+                self._browser_cdp = self._browser.new_browser_cdp_session()
+            self._browser_cdp.send(
+                "Browser.setDownloadBehavior",
+                {
+                    "behavior": "allow",
+                    "downloadPath": str(download_dir.resolve()),
+                    "eventsEnabled": True,
+                },
+            )
+            return True
+        except Exception:
+            return False
+
+    def restore_default_downloads(self) -> None:
+        if self._browser_cdp is not None:
+            try:
+                self._browser_cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+            except Exception:
+                pass
+
     def close(self) -> None:
+        self.restore_default_downloads()
+        if self._browser_cdp is not None:
+            try:
+                self._browser_cdp.detach()
+            except Exception:
+                pass
+            self._browser_cdp = None
         for key in list(self._owned_tabs):
             page = self._tabs.pop(key, None)
             if page is not None:
@@ -365,6 +480,7 @@ class PlaywrightCDPClient:
                     pass
         self._owned_tabs.clear()
         self._tabs.clear()
+        self._origins.clear()
         if self._pw is not None:
             try:
                 self._pw.stop()
@@ -376,34 +492,46 @@ class PlaywrightCDPClient:
 
     def _create_background_page(self, origin_url: str) -> Any:
         # Prefer CDP Target.createTarget(..., background=True) so user's active tab keeps focus
-        existing = list(self._context.pages)
+        existing = set(id(p) for p in self._context.pages)
+        created_via_cdp = False
         try:
-            anchor = existing[0] if existing else None
+            anchor = self._context.pages[0] if self._context.pages else None
             if anchor is not None:
                 cdp = self._context.new_cdp_session(anchor)
                 try:
-                    cdp.send("Target.createTarget", {"url": origin_url, "background": True})
+                    res = cdp.send("Target.createTarget", {"url": origin_url, "background": True})
+                    created_via_cdp = bool(res and res.get("targetId"))
                 finally:
                     cdp.detach()
-                for _ in range(30):
-                    for p in self._context.pages:
-                        if p not in existing:
-                            try:
-                                p.wait_for_load_state("domcontentloaded", timeout=20_000)
-                            except Exception:
-                                pass
-                            return p
-                    import time
-
-                    time.sleep(0.1)
+                if created_via_cdp:
+                    for _ in range(50):
+                        for p in self._context.pages:
+                            if id(p) not in existing:
+                                try:
+                                    p.wait_for_load_state("domcontentloaded", timeout=20_000)
+                                except Exception:
+                                    pass
+                                return p
+                        time.sleep(0.1)
         except Exception:
-            pass
+            created_via_cdp = False
+
+        if created_via_cdp:
+            # Target already created in Chrome — reuse newest matching page instead of opening a duplicate tab!
+            origin_host = origin_url.split("//", 1)[-1].split("/", 1)[0].lower()
+            for p in reversed(self._context.pages):
+                try:
+                    if not p.is_closed() and origin_host in (p.url or "").lower():
+                        return p
+                except Exception:
+                    continue
 
         page = self._context.new_page()
         page.goto(origin_url, wait_until="domcontentloaded", timeout=25_000)
         return page
 
     def ensure_tab(self, key: str, origin_url: str, background: bool = True) -> None:
+        self._origins[key] = origin_url
         page = self._tabs.get(key)
         if page is not None:
             try:
@@ -440,6 +568,41 @@ class PlaywrightCDPClient:
             except Exception:
                 pass
 
+    def open_challenge_page(self, key: str, challenge_url: str) -> None:
+        """Navigate the publisher tab directly to the blocked URL so the user actually sees the Cloudflare/login widget."""
+        self._owned_tabs.discard(key)
+        page = self._tabs.get(key)
+        if page is None:
+            return
+        try:
+            if challenge_url and challenge_url.startswith("http"):
+                try:
+                    page.goto(challenge_url, wait_until="domcontentloaded", timeout=15_000)
+                except Exception:
+                    # PDF download or Cloudflare redirect may abort goto; tab is still displaying the challenge
+                    pass
+            page.bring_to_front()
+        except Exception:
+            pass
+
+    def reset_tab_to_origin(self, key: str) -> None:
+        """After human verification or context destruction, cleanly reset tab back to publisher origin."""
+        origin = self._origins.get(key, "")
+        page = self._tabs.get(key)
+        try:
+            if page is None or page.is_closed():
+                if origin:
+                    self._tabs.pop(key, None)
+                    self.ensure_tab(key, origin, background=True)
+                return
+            if origin:
+                page.goto(origin, wait_until="domcontentloaded", timeout=20_000)
+                page.wait_for_timeout(400)
+        except Exception:
+            if origin:
+                self._tabs.pop(key, None)
+                self.ensure_tab(key, origin, background=True)
+
     def get_tab_url(self, key: str) -> str:
         page = self._tabs.get(key)
         if page is None:
@@ -458,9 +621,15 @@ class PlaywrightCDPClient:
         body: str | None = None,
         timeout_ms: int = 25_000,
     ) -> BrowserFetchResult:
-        page = self._tabs[key]
-        return chunked_fetch_from_evaluator(
-            page.evaluate,
+        def _eval(js: str, arg: Any = None) -> Any:
+            return self._tabs[key].evaluate(js, arg)
+
+        def _recover() -> None:
+            self.reset_tab_to_origin(key)
+
+        return chunked_fetch_with_recovery(
+            eval_fn=_eval,
+            recover_fn=_recover,
             url=url,
             method=method,
             headers=headers,
@@ -482,7 +651,6 @@ class PlaywrightCDPClient:
 
         page.on("request", _on_req)
         try:
-            # Try clicking the PDF button or finding articleId in page state
             art_id = page.evaluate(
                 """() => {
                     const html = document.documentElement.innerHTML;
@@ -506,12 +674,63 @@ class PlaywrightCDPClient:
                 pass
         return BrowserFetchResult(ok=False, status=404, url=article_url, error="sage_article_id_not_found")
 
+    def _cnki_search_abstract_url(self, page: Any, paper: dict[str, Any]) -> tuple[str, str]:
+        """Fallback: search kns.cnki.net by title to resolve a fresh abstract URL when missing or expired."""
+        title = (paper.get("title") or "").strip()
+        if not title:
+            return "", "missing_title_for_cnki_search"
+        page.goto("https://kns.cnki.net/kns8s/defaultresult/index", wait_until="domcontentloaded", timeout=25_000)
+        cur_url = str(page.url or "")
+        body_snip = page.evaluate("() => (document.body ? document.body.innerText.slice(0, 1000) : '')")
+        if any(k in cur_url.lower() for k in ("verify", "captcha", "tcaptcha")) or any(
+            k in body_snip for k in ("拼图校验", "安全验证", "请完成安全验证", "滑动拼图")
+        ):
+            return "", "cnki_puzzle_captcha"
+
+        inp = page.locator("input#txt_search, input.search-input").first
+        if inp.count() == 0:
+            return "", "cnki_search_input_not_found"
+        inp.fill(title[:80])
+        btn = page.locator("input.search-btn, button.search-btn").first
+        if btn.count() > 0:
+            btn.click(timeout=5_000)
+        else:
+            inp.press("Enter")
+        try:
+            page.wait_for_selector("table.result-table-list tbody tr a.fz14", timeout=12_000)
+        except Exception:
+            return "", "cnki_search_no_results"
+
+        candidates = page.evaluate(
+            """() => {
+                const rows = Array.from(document.querySelectorAll('table.result-table-list tbody tr'));
+                return rows.slice(0, 10).map(tr => {
+                    const a = tr.querySelector('a.fz14');
+                    const auth = tr.querySelector('td.author');
+                    return {
+                        title: a ? (a.innerText || '').trim() : '',
+                        href: a ? (a.href || '') : '',
+                        authors: auth ? (auth.innerText || '').trim() : '',
+                    };
+                });
+            }"""
+        )
+        hit = pick_best_cnki_search_result(paper, candidates or [])
+        return (hit, "") if hit else ("", "cnki_search_no_title_match")
+
     def cnki_trigger_download(self, tab_key: str, paper: dict[str, Any]) -> dict[str, Any]:
-        """Navigate a CNKI tab to article abstract -> trigger same-tab #pdfDown (preserves Referer)."""
+        """Navigate a CNKI tab to article abstract (with title-search fallback) -> trigger same-tab #pdfDown."""
         page = self._tabs[tab_key]
         cnki_url = (paper.get("cnki_url") or paper.get("url") or "").strip()
+        used_search = False
+
         if not cnki_url or "cnki.net" not in cnki_url.lower():
-            return {"status": "missing_url", "url": "", "reason": "missing_cnki_abstract_url"}
+            cnki_url, err = self._cnki_search_abstract_url(page, paper)
+            used_search = True
+            if err == "cnki_puzzle_captcha":
+                return {"status": "captcha", "url": str(page.url or ""), "reason": "cnki_puzzle_captcha"}
+            if not cnki_url:
+                return {"status": "missing_url", "url": str(page.url or ""), "reason": err or "missing_cnki_abstract_url"}
 
         page.goto(cnki_url, wait_until="domcontentloaded", timeout=25_000)
         cur_url = str(page.url or "")
@@ -529,6 +748,21 @@ class PlaywrightCDPClient:
                 return el ? el.href : '';
             }"""
         )
+        # If an old ?v=... CNKI abstract link expired and lacks #pdfDown, retry once via fresh title search!
+        if not pdf_href and not used_search:
+            fresh_url, err = self._cnki_search_abstract_url(page, paper)
+            if err == "cnki_puzzle_captcha":
+                return {"status": "captcha", "url": str(page.url or ""), "reason": "cnki_puzzle_captcha"}
+            if fresh_url:
+                page.goto(fresh_url, wait_until="domcontentloaded", timeout=25_000)
+                cur_url = str(page.url or "")
+                pdf_href = page.evaluate(
+                    """() => {
+                        const el = document.querySelector('a#pdfDown, a[name="pdfDown"], a.btn-dlpdf');
+                        return el ? el.href : '';
+                    }"""
+                )
+
         if not pdf_href:
             return {"status": "no_pdf_btn", "url": cur_url, "reason": "cnki_pdfDown_not_found"}
 

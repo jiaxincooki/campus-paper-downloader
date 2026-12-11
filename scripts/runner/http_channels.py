@@ -1,4 +1,4 @@
-"""Pure HTTP download track: Springer direct, Chinese official OA portals, and OpenAlex OA fallback."""
+"""Pure HTTP download track: Springer direct, Chinese official OA portals (domain-concurrent), and OpenAlex OA."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import re
 import shutil
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,7 +19,7 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import campus_dl
-from .config import CHINESE_OA_PORTALS, ChinesePortalSpec
+from .config import ChinesePortalSpec
 from .manifest import find_chinese_portal, strip_pua
 from .qa_batch import BatchEmitter, has_qa_stop_signal
 from .state import RunState
@@ -131,8 +132,11 @@ def direct_http_get(
     bypass_proxy: bool = True,
     legacy_tls: bool = False,
     allow_curl_fallback: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> tuple[int, str, bytes]:
-    """Perform a polite HTTP GET with real wall-clock deadline and optional Windows Schannel fallback."""
+    """Perform a polite HTTP GET with real wall-clock deadline, cancel check, and Windows Schannel fallback."""
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("stop_event_set")
     clean_url = strip_pua(url)
     hdrs = {"User-Agent": DEFAULT_UA}
     if headers:
@@ -152,6 +156,8 @@ def direct_http_get(
             ctype = resp.headers.get("Content-Type", "")
             chunks: list[bytes] = []
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("stop_event_set")
                 if time.monotonic() > deadline_at:
                     raise TimeoutError(f"wall_clock_deadline_{int(wall_clock_deadline)}s")
                 chunk = resp.read(65_536)
@@ -163,6 +169,8 @@ def direct_http_get(
         body = e.read(8192) if hasattr(e, "read") else b""
         return int(e.code), e.headers.get("Content-Type", "") if e.headers else "", body
     except (ssl.SSLError, urllib.error.URLError, ConnectionResetError) as e:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("stop_event_set") from e
         if allow_curl_fallback and clean_url.startswith("https://"):
             return _curl_fallback_get(clean_url, hdrs, wall_clock_deadline)
         raise e
@@ -198,6 +206,7 @@ class SpringerDirectChannel:
         base_url: str = "https://link.springer.com",
         workers: int = 2,
         pause_seconds: float = 0.5,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.workspace = workspace
         self.state = state
@@ -205,10 +214,14 @@ class SpringerDirectChannel:
         self.base_url = base_url.rstrip("/")
         self.workers = max(1, workers)
         self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
 
     def _download_one(self, paper: dict[str, Any]) -> tuple[bool, str]:
-        if has_qa_stop_signal(self.workspace):
-            return False, "qa_early_stop"
+        if self._should_stop():
+            return False, "stopped"
         doi = paper.get("doi") or ""
         if not doi:
             self.state.mark_failed(paper["index"], "missing_doi")
@@ -216,7 +229,13 @@ class SpringerDirectChannel:
 
         url = f"{self.base_url}/content/pdf/{doi}.pdf"
         try:
-            status, _, data = direct_http_get(url, timeout=25.0, wall_clock_deadline=60.0, bypass_proxy=True)
+            status, _, data = direct_http_get(
+                url,
+                timeout=25.0,
+                wall_clock_deadline=60.0,
+                bypass_proxy=True,
+                stop_event=self.stop_event,
+            )
             if status != 200:
                 self.state.mark_failed(paper["index"], f"http_{status}")
                 return False, f"http_{status}"
@@ -230,11 +249,13 @@ class SpringerDirectChannel:
             self.state.mark_downloaded(paper["index"], "springer", rel, sha, pages, msg)
             self.emitter.record_landed(paper, saved, data, pages, True, msg)
             return True, msg
+        except InterruptedError:
+            return False, "stopped"
         except Exception as e:
             self.state.mark_failed(paper["index"], f"err:{type(e).__name__}")
             return False, f"err:{type(e).__name__}"
         finally:
-            if self.pause_seconds > 0:
+            if self.pause_seconds > 0 and not self._should_stop():
                 time.sleep(self.pause_seconds)
 
     def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
@@ -252,7 +273,7 @@ class SpringerDirectChannel:
 
 
 class ChineseOAPortalChannel:
-    """Per-domain concurrent downloader for Chinese official journal OA portals with slider circuit breaker."""
+    """Per-domain concurrent downloader for Chinese official journal OA portals with shared slider breaker."""
 
     def __init__(
         self,
@@ -260,11 +281,16 @@ class ChineseOAPortalChannel:
         state: RunState,
         emitter: BatchEmitter,
         pause_seconds: float = 0.6,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.workspace = workspace
         self.state = state
         self.emitter = emitter
         self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
 
     def _group_key(self, paper: dict[str, Any]) -> tuple[str, ChinesePortalSpec | None]:
         spec = find_chinese_portal(
@@ -277,38 +303,39 @@ class ChineseOAPortalChannel:
         u = paper.get("pdf_url") or paper.get("url") or ""
         parsed = urlparse(u)
         if parsed.hostname:
-            # Distinguish independent path prefixes on localhost test servers cleanly
             prefix = parsed.path.strip("/").split("/", 1)[0] if parsed.hostname in {"127.0.0.1", "localhost"} else ""
             return f"{parsed.hostname}/{prefix}" if prefix else parsed.hostname, None
         return "unknown_cn_oa", None
 
     def _run_domain(self, domain_key: str, spec: ChinesePortalSpec | None, items: list[dict[str, Any]]) -> dict[str, int]:
-        downloaded = 0
-        rerouted = 0
         deadline = spec.stream_deadline_sec if spec else 120.0
+        domain_workers = max(1, min(len(items), spec.workers if spec else 2))
 
-        # Immediately reroute slider-guarded portals to CNKI without probing
         if spec and spec.slider_guarded:
             for p in items:
                 self.state.reroute_paper(p["index"], "cnki", reason=f"slider_portal:{spec.domain}")
-                rerouted += 1
-            return {"downloaded": 0, "rerouted": rerouted}
+            return {"downloaded": 0, "rerouted": len(items)}
 
-        circuit_open = False
-        for paper in items:
-            if has_qa_stop_signal(self.workspace):
-                break
-            if circuit_open:
+        circuit_open = threading.Event()
+        counts = {"downloaded": 0, "rerouted": 0}
+        count_lock = threading.Lock()
+
+        def _process_one(paper: dict[str, Any]) -> None:
+            if self._should_stop():
+                return
+            if circuit_open.is_set():
                 self.state.reroute_paper(paper["index"], "cnki", reason=f"domain_slider_circuit_open:{domain_key}")
-                rerouted += 1
-                continue
+                with count_lock:
+                    counts["rerouted"] += 1
+                return
 
             article_url = strip_pua(paper.get("url") or "")
             pdf_url = strip_pua(paper.get("pdf_url") or "")
             if not pdf_url and not article_url:
                 self.state.reroute_paper(paper["index"], "cnki", reason="no_oa_url")
-                rerouted += 1
-                continue
+                with count_lock:
+                    counts["rerouted"] += 1
+                return
 
             try:
                 if not pdf_url:
@@ -318,18 +345,21 @@ class ChineseOAPortalChannel:
                         wall_clock_deadline=45.0,
                         bypass_proxy=True,
                         legacy_tls=True,
+                        stop_event=self.stop_event,
                     )
                     if st_a != 200 or is_slider_guard_html(html_bytes):
                         if is_slider_guard_html(html_bytes):
-                            circuit_open = True
+                            circuit_open.set()
                         self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_article_blocked_{st_a}")
-                        rerouted += 1
-                        continue
+                        with count_lock:
+                            counts["rerouted"] += 1
+                        return
                     pdf_url = extract_portal_pdf_url(article_url, html_bytes.decode("utf-8", errors="ignore"))
                     if not pdf_url:
                         self.state.reroute_paper(paper["index"], "cnki", reason="oa_pdf_url_not_found")
-                        rerouted += 1
-                        continue
+                        with count_lock:
+                            counts["rerouted"] += 1
+                        return
 
                 hdrs = {"Referer": article_url} if article_url else {}
                 st_p, _, data = direct_http_get(
@@ -339,18 +369,21 @@ class ChineseOAPortalChannel:
                     wall_clock_deadline=deadline,
                     bypass_proxy=True,
                     legacy_tls=True,
+                    stop_event=self.stop_event,
                 )
                 if st_p != 200:
                     self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_pdf_http_{st_p}")
-                    rerouted += 1
-                    continue
+                    with count_lock:
+                        counts["rerouted"] += 1
+                    return
 
                 if b"%PDF-" not in data[:1024]:
                     if is_slider_guard_html(data):
-                        circuit_open = True
+                        circuit_open.set()
                     self.state.reroute_paper(paper["index"], "cnki", reason="oa_slider_or_html")
-                    rerouted += 1
-                    continue
+                    with count_lock:
+                        counts["rerouted"] += 1
+                    return
 
                 ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
                 scanned_ok, scanned_pages = (False, 0)
@@ -358,8 +391,9 @@ class ChineseOAPortalChannel:
                     scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
                 if not ok and not scanned_ok:
                     self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_verify_fail:{msg}")
-                    rerouted += 1
-                    continue
+                    with count_lock:
+                        counts["rerouted"] += 1
+                    return
 
                 final_pages = pages if ok else scanned_pages
                 saved = campus_dl.save_atomic(self.workspace, paper, data)
@@ -367,15 +401,39 @@ class ChineseOAPortalChannel:
                 rel = f"{paper['folder']}/{paper['filename']}"
                 self.state.mark_downloaded(paper["index"], "cn_oa", rel, sha, final_pages, msg)
                 self.emitter.record_landed(paper, saved, data, final_pages, ok, msg)
-                downloaded += 1
+                with count_lock:
+                    counts["downloaded"] += 1
+            except InterruptedError:
+                return
             except Exception as e:
                 self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_err:{type(e).__name__}")
-                rerouted += 1
+                with count_lock:
+                    counts["rerouted"] += 1
             finally:
-                if self.pause_seconds > 0:
+                if self.pause_seconds > 0 and not self._should_stop():
                     time.sleep(self.pause_seconds)
 
-        return {"downloaded": downloaded, "rerouted": rerouted}
+        # Probe item 0 first when workers > 1 so slider-guarded domains trip immediately without hitting N times
+        if items and not self._should_stop():
+            _process_one(items[0])
+        rest = items[1:]
+        if rest and not self._should_stop():
+            if circuit_open.is_set():
+                for p in rest:
+                    self.state.reroute_paper(p["index"], "cnki", reason=f"domain_slider_circuit_open:{domain_key}")
+                    counts["rerouted"] += 1
+            elif domain_workers == 1:
+                for p in rest:
+                    if self._should_stop():
+                        break
+                    _process_one(p)
+            else:
+                with ThreadPoolExecutor(max_workers=domain_workers) as dpool:
+                    futs = [dpool.submit(_process_one, p) for p in rest]
+                    for fut in as_completed(futs):
+                        fut.result()
+
+        return counts
 
     def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
         by_domain: dict[str, tuple[ChinesePortalSpec | None, list[dict[str, Any]]]] = {}
@@ -410,6 +468,7 @@ class OpenAlexOAChannel:
         api_base: str = "https://api.openalex.org",
         mailto: str = "campus-paper-downloader@example.org",
         pause_seconds: float = 0.2,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.workspace = workspace
         self.state = state
@@ -417,6 +476,10 @@ class OpenAlexOAChannel:
         self.api_base = api_base.rstrip("/")
         self.mailto = mailto
         self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
 
     def _candidate_pdf_urls(self, work: dict[str, Any]) -> list[str]:
         urls: list[str] = []
@@ -433,7 +496,7 @@ class OpenAlexOAChannel:
         downloaded = 0
         unavailable = 0
         for paper in papers:
-            if has_qa_stop_signal(self.workspace):
+            if self._should_stop():
                 break
             doi = paper.get("doi") or ""
             if not doi:
@@ -445,11 +508,12 @@ class OpenAlexOAChannel:
             try:
                 st, _, body = direct_http_get(
                     api_url,
-                    headers={"User-Agent": f"campus-paper-downloader/2.0 (mailto:{self.mailto})"},
+                    headers={"User-Agent": f"campus-paper-downloader/2.2 (mailto:{self.mailto})"},
                     timeout=15.0,
                     wall_clock_deadline=30.0,
                     bypass_proxy=False,
                     allow_curl_fallback=False,
+                    stop_event=self.stop_event,
                 )
                 if st != 200:
                     self.state.mark_unavailable(paper["index"], f"openalex_http_{st}")
@@ -459,6 +523,8 @@ class OpenAlexOAChannel:
                 candidates = self._candidate_pdf_urls(work)
                 got = False
                 for pdf_url in candidates:
+                    if self._should_stop():
+                        break
                     try:
                         pst, _, data = direct_http_get(
                             pdf_url,
@@ -466,6 +532,7 @@ class OpenAlexOAChannel:
                             wall_clock_deadline=60.0,
                             bypass_proxy=False,
                             allow_curl_fallback=False,
+                            stop_event=self.stop_event,
                         )
                         if pst != 200 or b"%PDF-" not in data[:1024]:
                             continue
@@ -480,16 +547,20 @@ class OpenAlexOAChannel:
                         downloaded += 1
                         got = True
                         break
+                    except InterruptedError:
+                        break
                     except Exception:
                         continue
-                if not got:
+                if not got and not self._should_stop():
                     self.state.mark_unavailable(paper["index"], "no_verified_oa_copy")
                     unavailable += 1
+            except InterruptedError:
+                break
             except Exception as e:
                 self.state.mark_unavailable(paper["index"], f"openalex_err:{type(e).__name__}")
                 unavailable += 1
             finally:
-                if self.pause_seconds > 0:
+                if self.pause_seconds > 0 and not self._should_stop():
                     time.sleep(self.pause_seconds)
 
         return {"downloaded": downloaded, "unavailable": unavailable, "stop_kind": "done"}

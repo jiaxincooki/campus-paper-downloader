@@ -1166,10 +1166,33 @@ def cmd_audit(args: argparse.Namespace) -> None:
                 "reason": f"duplicate_content_hash({grp['sha256_16']}; count={len(grp['files'])}; peers={peer_names})",
             })
 
+    qa_passed_indices: set[int] = set()
+    state_path = workspace / ".cache" / "run_state.json"
+    if state_path.exists():
+        try:
+            st_data = json.loads(state_path.read_text(encoding="utf-8"))
+            for k, v in (st_data.get("papers") or {}).items():
+                if str(k).isdigit() and (v or {}).get("qa_status") == "passed":
+                    qa_passed_indices.add(int(k))
+        except Exception:
+            pass
+
+    for item in flagged:
+        idx_val = item.get("index")
+        is_dup = str(item.get("reason") or "").startswith("duplicate_content_hash")
+        item["visually_verified"] = bool(
+            (not is_dup) and idx_val is not None and int(idx_val) in qa_passed_indices
+        )
+
+    visually_verified_flagged = sum(1 for x in flagged if x.get("visually_verified"))
+    unverified_flagged = len(flagged) - visually_verified_flagged
+
     result = {
         "total_expected": len(papers),
         "total_checked_on_disk": checked,
         "flagged_count": len(flagged),
+        "visually_verified_flagged": visually_verified_flagged,
+        "unverified_flagged": unverified_flagged,
         "duplicate_hash_groups": len(duplicate_groups),
         "duplicate_groups": duplicate_groups,
         "by_folder": by_folder,
@@ -1178,7 +1201,9 @@ def cmd_audit(args: argparse.Namespace) -> None:
     write_json(result, Path(args.output))
     print(
         f"Success! Audit written to {args.output} "
-        f"(checked={checked}/{len(papers)}, flagged={len(flagged)}, dup_hashes={len(duplicate_groups)})"
+        f"(checked={checked}/{len(papers)}, flagged={len(flagged)} "
+        f"[visual_ok={visually_verified_flagged}, unverified={unverified_flagged}], "
+        f"dup_hashes={len(duplicate_groups)})"
     )
 
 

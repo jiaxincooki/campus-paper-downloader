@@ -63,6 +63,8 @@ class DualTrackScheduler:
         no_wait: bool = False,
         interactive: bool = False,
         keep_alive_on_block: bool = False,
+        stop_event: threading.Event | None = None,
+        on_resume_channel: Callable[[str], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         prompt_fn: Callable[[str], str] = input,
     ) -> None:
@@ -76,6 +78,8 @@ class DualTrackScheduler:
         self.no_wait = no_wait
         self.interactive = interactive
         self.keep_alive_on_block = keep_alive_on_block
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self.on_resume_channel = on_resume_channel
         self.sleep_fn = sleep_fn
         self.prompt_fn = prompt_fn
         self.blocked_path = workspace / ".cache" / "blocked.json"
@@ -195,7 +199,15 @@ class DualTrackScheduler:
 
                 if ready_channel is not None:
                     items = runnable_browser[ready_channel]
-                    res = self.browser_runner(ready_channel, items)
+                    try:
+                        res = self.browser_runner(ready_channel, items)
+                    except Exception as exc:
+                        print(
+                            f"[CHANNEL_ERROR] channel={ready_channel} raised {type(exc).__name__}: {exc}; "
+                            "isolating channel and continuing other publishers.",
+                            flush=True,
+                        )
+                        res = {"downloaded": 0, "stop_kind": "error", "reason": f"channel_exc:{type(exc).__name__}"}
                     stop_kind = res.get("stop_kind", "done")
 
                     if stop_kind in {"done", "error"}:
@@ -223,6 +235,8 @@ class DualTrackScheduler:
                             self.prompt_fn("Press Enter to resume (or Ctrl+C to pause): ")
                             self._clear_blocked()
                             self.state.set_channel_ready(ready_channel)
+                            if self.on_resume_channel is not None:
+                                self.on_resume_channel(ready_channel)
                             continue
                         if self.keep_alive_on_block:
                             self.state.set_engine_status("blocked_human")
@@ -240,6 +254,8 @@ class DualTrackScheduler:
                             clear_resume_signal(self.workspace)
                             self._clear_blocked()
                             self.state.set_channel_ready(ready_channel)
+                            if self.on_resume_channel is not None:
+                                self.on_resume_channel(ready_channel)
                             self.state.set_engine_status("running")
                             continue
                         self.state.set_engine_status("blocked_human")
@@ -289,8 +305,9 @@ class DualTrackScheduler:
                     self.sleep_fn(min(2.0, remaining))
                 self.state.set_engine_status("running")
         finally:
+            self.stop_event.set()
             if http_thread.is_alive():
-                http_thread.join(timeout=10.0)
+                http_thread.join(timeout=15.0)
             self.emitter.flush_tail()
 
         self.state.set_engine_status("done")

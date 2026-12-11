@@ -224,3 +224,39 @@ def test_qa_next_surfaces_blocked_human_and_resume_subcommand_writes_signal(tmp_
     sig = json.loads((cache / "resume_signal.json").read_text(encoding="utf-8"))
     assert sig["note"] == "captcha_done"
 
+
+def test_audit_splits_visually_verified_flagged_from_unverified_flagged(tmp_path: Path, pdf_factory):
+    """UX-9: audit reads run_state.json so visually-passed short/scanned PDFs are separated from unverified flags."""
+    ws = tmp_path / "audit_ws"
+    (ws / "CAIE").mkdir(parents=True)
+    (ws / ".cache").mkdir(parents=True)
+
+    # Create a legitimate 3-page Technical Note (flagged by default min_pages=4)
+    pdf3 = pdf_factory("Note on single machine scheduling\nAuthor: Jin Qian", extra_pages=2)
+    (ws / "CAIE" / "note3.pdf").write_bytes(pdf3)
+
+    papers = [
+        {
+            "index": 1,
+            "title": "Note on single machine scheduling",
+            "authors": "Jin Qian",
+            "doi": "10.1016/j.cie.2023.109750",
+            "folder": "CAIE",
+            "filename": "note3.pdf",
+            "publisher": "elsevier",
+        }
+    ]
+    papers_path = ws / ".cache" / "manifest.json"
+    papers_path.write_text(json.dumps(papers), encoding="utf-8")
+    (ws / ".cache" / "run_state.json").write_text(
+        json.dumps({"papers": {"1": {"status": "downloaded", "qa_status": "passed"}}}),
+        encoding="utf-8",
+    )
+    out_audit = ws / "audit.json"
+    r = _run_cli("audit", "--papers", str(papers_path), "--workspace", str(ws), "--output", str(out_audit))
+    assert r.returncode == 0, r.stderr
+    rep = json.loads(out_audit.read_text(encoding="utf-8"))
+    assert rep["visually_verified_flagged"] == 1
+    assert rep["unverified_flagged"] == 0
+
+

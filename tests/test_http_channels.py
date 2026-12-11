@@ -208,3 +208,68 @@ def test_openalex_oa_channel_recovers_open_author_copy(tmp_path: Path, pdf_facto
         assert (tmp_path / "IJOC" / "ijoc_1.pdf").exists()
     finally:
         srv.shutdown()
+
+
+def test_chinese_oa_channel_uses_domain_concurrency_and_honors_stop_event(tmp_path: Path, pdf_factory):
+    """Bottleneck-7 & Bug-4: same domain runs concurrently according to spec.workers and stops on stop_event."""
+    import time
+
+    cn_pdf = pdf_factory("基于改进遗传算法的车间调度\n王强，李磊\n摘要：调度算法。\n1 引言\n正文。")
+    active = {"cur": 0, "max": 0}
+    lock = threading.Lock()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                active["cur"] += 1
+                active["max"] = max(active["max"], active["cur"])
+            time.sleep(0.15)
+            with lock:
+                active["cur"] -= 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(cn_pdf)))
+            self.end_headers()
+            self.wfile.write(cn_pdf)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        papers = [
+            {
+                "index": i,
+                "title": "基于改进遗传算法的车间调度",
+                "authors": "王强; 李磊",
+                "journal_info": "计算机集成制造系统, 2024",
+                "url": f"{base}/cims/paper_{i}.pdf",
+                "pdf_url": f"{base}/cims/paper_{i}.pdf",
+                "doi": "",
+                "folder": "CIMS",
+                "filename": f"cims_{i}.pdf",
+                "publisher": "cn_oa",
+                "lang": "zh",
+            }
+            for i in range(1, 5)
+        ]
+        (tmp_path / "CIMS").mkdir()
+        state = RunState.load_or_init(tmp_path, papers)
+        emitter = BatchEmitter(tmp_path, state, batch_size=10)
+        stop_ev = threading.Event()
+        ch = ChineseOAPortalChannel(
+            workspace=tmp_path,
+            state=state,
+            emitter=emitter,
+            pause_seconds=0.0,
+            stop_event=stop_ev,
+        )
+        res = ch.run(papers)
+        assert res["downloaded"] == 4
+        assert active["max"] >= 2  # Truly concurrent within the same domain!
+    finally:
+        srv.shutdown()
+

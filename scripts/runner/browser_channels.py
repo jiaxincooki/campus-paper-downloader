@@ -40,6 +40,13 @@ def _is_challenge(status: int, preview: str) -> bool:
     return bool(CHALLENGE_RE.search(preview or ""))
 
 
+def _escalate_challenge(browser: BrowserClient, channel: str, challenge_url: str) -> None:
+    if challenge_url and hasattr(browser, "open_challenge_page"):
+        browser.open_challenge_page(channel, challenge_url)
+    else:
+        browser.bring_to_front(channel)
+
+
 def _lookup_paper_id(id_map: dict[str, str], paper: dict[str, Any]) -> str:
     """Lookup resolved PII/arnumber supporting both index-keyed (resolve-pii/ieee) and DOI-keyed maps."""
     idx = paper.get("index")
@@ -162,14 +169,18 @@ def run_elsevier_batch(
                     "stop_kind": "cooling",
                     "reason": "elsevier_403_CPE00001",
                 }
-            browser.bring_to_front("elsevier")
+            _escalate_challenge(
+                browser,
+                "elsevier",
+                f"https://www.sciencedirect.com/science/article/pii/{send_piis[0]}",
+            )
             reason = f"elsevier_dl_http_{r2.status}:{cpe.group(0) if cpe else 'session_refresh_needed'}"
             state.set_channel_blocked_human("elsevier", reason, r2.url)
             return {
                 "downloaded": downloaded,
                 "stop_kind": "blocked_human",
                 "reason": reason,
-                "tab_url": r2.url,
+                "tab_url": f"https://www.sciencedirect.com/science/article/pii/{send_piis[0]}",
             }
 
         wanted_indices = [int(p["index"]) for p in chunk]
@@ -244,17 +255,29 @@ def _run_direct_browser_pdf_channel(
         res = browser.fetch_chunked(channel, url, timeout_ms=quota.timeout_ms)
         if not res.ok:
             if _is_challenge(res.status, res.text_preview):
-                browser.bring_to_front(channel)
+                challenge_url = res.url or url
+                _escalate_challenge(browser, channel, challenge_url)
                 reason = f"{channel}_challenge_http_{res.status}"
-                state.set_channel_blocked_human(channel, reason, res.url)
-                return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+                state.set_channel_blocked_human(channel, reason, challenge_url)
+                return {
+                    "downloaded": downloaded,
+                    "stop_kind": "blocked_human",
+                    "reason": reason,
+                    "tab_url": challenge_url,
+                }
             state.mark_failed(paper["index"], f"http_{res.status}")
         elif b"%PDF-" not in res.body_bytes[:1024]:
             if _is_challenge(200, res.text_preview):
-                browser.bring_to_front(channel)
+                challenge_url = res.url or url
+                _escalate_challenge(browser, channel, challenge_url)
                 reason = f"{channel}_cloudflare_html"
-                state.set_channel_blocked_human(channel, reason, res.url)
-                return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+                state.set_channel_blocked_human(channel, reason, challenge_url)
+                return {
+                    "downloaded": downloaded,
+                    "stop_kind": "blocked_human",
+                    "reason": reason,
+                    "tab_url": challenge_url,
+                }
             state.mark_failed(paper["index"], "non_pdf_no_access")
         else:
             ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
@@ -526,10 +549,17 @@ def run_cnki_batch(
     quota = PUBLISHER_QUOTAS["cnki"]
     pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
 
+    cdp_redirected = False
     if downloads_dir is None:
-        detected = campus_dl._detect_browser_downloads()
-        dl_str = detected.get("chrome") or detected.get("edge") or str(Path.home() / "Downloads")
-        downloads_dir = Path(dl_str)
+        ws_dl = workspace / ".cache" / "cnki_downloads"
+        ws_dl.mkdir(parents=True, exist_ok=True)
+        if hasattr(browser, "set_download_directory") and browser.set_download_directory(ws_dl):
+            downloads_dir = ws_dl
+            cdp_redirected = True
+        else:
+            detected = campus_dl._detect_browser_downloads()
+            dl_str = detected.get("chrome") or detected.get("edge") or str(ws_dl)
+            downloads_dir = Path(dl_str)
     downloads_dir.mkdir(parents=True, exist_ok=True)
 
     tab_keys = [f"cnki_{i}" for i in range(max(1, min(3, len(papers))))]
@@ -537,57 +567,61 @@ def run_cnki_batch(
         browser.ensure_tab(tk, quota.origin_url, background=True)
 
     downloaded = 0
-    for pos, paper in enumerate(papers):
-        if has_qa_stop_signal(workspace):
-            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
-        tk = tab_keys[pos % len(tab_keys)]
-        before = set(downloads_dir.glob("*.pdf"))
-        ev = browser.cnki_trigger_download(tk, paper)
-        ev_status = ev.get("status", "")
+    try:
+        for pos, paper in enumerate(papers):
+            if has_qa_stop_signal(workspace):
+                return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+            tk = tab_keys[pos % len(tab_keys)]
+            before = set(downloads_dir.glob("*.pdf"))
+            ev = browser.cnki_trigger_download(tk, paper)
+            ev_status = ev.get("status", "")
 
-        if ev_status in {"captcha", "session_expired"}:
-            browser.bring_to_front(tk)
-            reason = ev.get("reason") or f"cnki_{ev_status}"
-            tab_url = ev.get("url") or ""
-            state.set_channel_blocked_human("cnki", reason, tab_url)
-            return {
-                "downloaded": downloaded,
-                "stop_kind": "blocked_human",
-                "reason": reason,
-                "tab_url": tab_url,
-            }
+            if ev_status in {"captcha", "session_expired"}:
+                browser.bring_to_front(tk)
+                reason = ev.get("reason") or f"cnki_{ev_status}"
+                tab_url = ev.get("url") or ""
+                state.set_channel_blocked_human("cnki", reason, tab_url)
+                return {
+                    "downloaded": downloaded,
+                    "stop_kind": "blocked_human",
+                    "reason": reason,
+                    "tab_url": tab_url,
+                }
 
-        if ev_status != "triggered":
-            state.mark_failed(paper["index"], ev.get("reason") or f"cnki_{ev_status}")
-            continue
+            if ev_status != "triggered":
+                state.mark_failed(paper["index"], ev.get("reason") or f"cnki_{ev_status}")
+                continue
 
-        landed = _match_downloaded_cnki_pdf(downloads_dir, before, paper, poll_timeout=poll_timeout)
-        if landed is None:
-            state.mark_failed(paper["index"], "cnki_download_timeout")
-            continue
+            landed = _match_downloaded_cnki_pdf(downloads_dir, before, paper, poll_timeout=poll_timeout)
+            if landed is None:
+                state.mark_failed(paper["index"], "cnki_download_timeout")
+                continue
 
-        data = landed.read_bytes()
-        ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
-        scanned_ok, scanned_pages = (False, 0)
-        if not ok:
-            scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
+            data = landed.read_bytes()
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+            scanned_ok, scanned_pages = (False, 0)
+            if not ok:
+                scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
 
-        if ok or scanned_ok:
-            final_pages = pages if ok else scanned_pages
-            saved = campus_dl.save_atomic(workspace, paper, data)
-            sha = hashlib.sha256(data).hexdigest()
-            rel = f"{paper['folder']}/{paper['filename']}"
-            state.mark_downloaded(paper["index"], "cnki", rel, sha, final_pages, msg)
-            emitter.record_landed(paper, saved, data, final_pages, ok, msg)
-            downloaded += 1
-            try:
-                os.remove(landed)
-            except OSError:
-                pass
-        else:
-            state.mark_failed(paper["index"], f"cnki_verify_fail:{msg}")
+            if ok or scanned_ok:
+                final_pages = pages if ok else scanned_pages
+                saved = campus_dl.save_atomic(workspace, paper, data)
+                sha = hashlib.sha256(data).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                state.mark_downloaded(paper["index"], "cnki", rel, sha, final_pages, msg)
+                emitter.record_landed(paper, saved, data, final_pages, ok, msg)
+                downloaded += 1
+                try:
+                    os.remove(landed)
+                except OSError:
+                    pass
+            else:
+                state.mark_failed(paper["index"], f"cnki_verify_fail:{msg}")
 
-        if pause > 0:
-            time.sleep(pause)
+            if pause > 0:
+                time.sleep(pause)
+    finally:
+        if cdp_redirected and hasattr(browser, "restore_default_downloads"):
+            browser.restore_default_downloads()
 
     return {"downloaded": downloaded, "stop_kind": "done"}

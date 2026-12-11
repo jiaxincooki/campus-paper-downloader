@@ -31,6 +31,8 @@ class FakeBrowserClient:
         self.downloads_dir = downloads_dir
         self.ensured_tabs: list[tuple[str, str]] = []
         self.foregrounded: list[str] = []
+        self.challenge_urls: list[tuple[str, str]] = []
+        self.reset_tabs: list[str] = []
         self.cnki_events: list[dict[str, Any]] = []
 
     def ensure_tab(self, key: str, origin_url: str, background: bool = True) -> None:
@@ -38,6 +40,13 @@ class FakeBrowserClient:
 
     def bring_to_front(self, key: str) -> None:
         self.foregrounded.append(key)
+
+    def open_challenge_page(self, key: str, challenge_url: str) -> None:
+        self.challenge_urls.append((key, challenge_url))
+        self.foregrounded.append(key)
+
+    def reset_tab_to_origin(self, key: str) -> None:
+        self.reset_tabs.append(key)
 
     def fetch_chunked(
         self,
@@ -302,6 +311,7 @@ def test_tf_cloudflare_brings_tab_to_front_and_blocks_human(tmp_path: Path):
     res = run_tf_batch(browser=browser, papers=papers, workspace=tmp_path, state=state, emitter=emitter, pause_seconds=0.0)
     assert res["stop_kind"] == "blocked_human"
     assert "tf" in browser.foregrounded
+    assert browser.challenge_urls == [("tf", "https://www.tandfonline.com/doi/pdf/10.1080/00207543.2024.11111?download=true")]
 
 
 def test_informs_403_probe_reroutes_all_to_openalex_oa(tmp_path: Path):
@@ -560,5 +570,82 @@ def test_elsevier_and_ieee_accept_index_keyed_maps_from_resolve_cli(tmp_path: Pa
     )
     assert res_ieee["downloaded"] == 1
     assert (tmp_path / "sub" / "TASE" / "t7.pdf").exists()
+
+
+def test_chunked_fetch_retries_after_execution_context_destroyed():
+    """Bug-1: Playwright 'Execution context was destroyed' during evaluate triggers origin reset + retry."""
+    from runner.browser import chunked_fetch_with_recovery
+
+    calls = {"eval": 0, "recover": 0}
+    payload = b"%PDF-1.7\nhello world\n%%EOF"
+    store: dict[str, bytes] = {}
+
+    def flaky_eval(js: str, arg: Any = None):
+        if "__cpd_start" in js:
+            calls["eval"] += 1
+            if calls["eval"] == 1:
+                raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+            store["t1"] = payload
+            return {
+                "ok": True,
+                "status": 200,
+                "url": arg["url"],
+                "contentType": "application/pdf",
+                "retryAfter": "",
+                "totalBytes": len(payload),
+                "token": "t1",
+                "textPreview": "",
+                "error": "",
+            }
+        if "__cpd_slice" in js:
+            raw = store[arg["token"]]
+            return base64.b64encode(raw[arg["offset"] : arg["offset"] + arg["length"]]).decode("ascii")
+        if "__cpd_release" in js:
+            store.pop(arg["token"], None)
+            return True
+        raise AssertionError(js)
+
+    def recover_fn():
+        calls["recover"] += 1
+
+    res = chunked_fetch_with_recovery(
+        eval_fn=flaky_eval,
+        recover_fn=recover_fn,
+        url="https://www.tandfonline.com/doi/pdf/10.1080/test?download=true",
+    )
+    assert res.ok is True
+    assert res.body_bytes == payload
+    assert calls["recover"] == 1
+
+
+def test_browser_track_order_starts_cooldown_and_probe_publishers_first():
+    from runner.config import BROWSER_TRACK_ORDER
+
+    assert BROWSER_TRACK_ORDER.index("ieee") < BROWSER_TRACK_ORDER.index("tf")
+    assert BROWSER_TRACK_ORDER.index("informs") < BROWSER_TRACK_ORDER.index("tf")
+    assert BROWSER_TRACK_ORDER.index("elsevier") < BROWSER_TRACK_ORDER.index("tf")
+
+
+def test_pick_best_cnki_search_result_matches_title_and_author():
+    from runner.browser import pick_best_cnki_search_result
+
+    candidates = [
+        {
+            "title": "基于改进粒子群算法的车间调度研究",
+            "authors": "张三; 李四",
+            "href": "https://kns.cnki.net/kcms2/article/abstract?v=wrong",
+        },
+        {
+            "title": "多目标柔性作业车间调度算法研究",
+            "authors": "王强; 陈明",
+            "href": "https://kns.cnki.net/kcms2/article/abstract?v=right",
+        },
+    ]
+    hit = pick_best_cnki_search_result(
+        {"title": "多目标柔性作业车间调度算法研究", "authors": "王强; 陈明"},
+        candidates,
+    )
+    assert hit == "https://kns.cnki.net/kcms2/article/abstract?v=right"
+
 
 

@@ -156,3 +156,30 @@ def test_parse_csv_supports_chinese_academic_column_aliases(tmp_path: Path):
     assert papers[1]["doi"] == "10.1016/j.caie.2023.109001"
     assert papers[1]["publisher"] == "elsevier"
 
+
+def test_classify_publisher_prioritizes_cnki_url_and_avoids_iem_substring_collision():
+    # Bug-5a: Explicit kns.cnki.net URL must route directly to cnki even if journal has an OA portal
+    assert classify_publisher(
+        title="考虑原料替代的多周期批量生产策略研究",
+        journal_info="中国管理科学, 2024",
+        url="https://kns.cnki.net/kcms2/article/abstract?v=abc123",
+    ) == "cnki"
+    assert classify_publisher(
+        title="考虑交叉销售的BOPS调货策略",
+        journal_info="运筹与管理, 2023",
+        url="https://kns.cnki.net/kcms2/article/abstract?v=xyz789",
+    ) == "cnki"
+    # Bug-5b: "工业工程与管理" must NOT match "工业工程" (iej.gdut.edu.cn)
+    assert classify_publisher(
+        title="考虑制造业即时物流的拣选订单分配与排序优化研究",
+        journal_info="工业工程与管理, 2024",
+        url="",
+    ) == "cnki"
+    # True "工业工程" still routes to cn_oa
+    assert classify_publisher(
+        title="柔性作业车间调度优化研究",
+        journal_info="工业工程, 2024",
+        url="https://iej.gdut.edu.cn/cn/article/doi/10.3969/j.issn.1007-7375.2024.01.001",
+    ) == "cn_oa"
+
+

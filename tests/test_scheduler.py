@@ -366,3 +366,56 @@ def test_scheduler_keep_alive_on_block_resumes_in_process_via_signal_file(tmp_pa
     assert not (tmp_path / ".cache" / "resume_signal.json").exists()
 
 
+def test_scheduler_isolates_single_channel_exception_and_continues_other_channels(tmp_path: Path):
+    """Bug-1: An unexpected exception in one browser channel must NOT abort remaining channels."""
+    papers = [
+        {
+            "index": 1,
+            "title": "TF Crashing Paper",
+            "authors": "Wei Zhang",
+            "doi": "10.1080/00207543.2024.0001",
+            "folder": "IJPR",
+            "filename": "p1.pdf",
+            "publisher": "tf",
+            "lang": "en",
+        },
+        {
+            "index": 2,
+            "title": "Wiley Healthy Paper",
+            "authors": "Ming Li",
+            "doi": "10.1002/nav.22100",
+            "folder": "NRL",
+            "filename": "p2.pdf",
+            "publisher": "wiley",
+            "lang": "en",
+        },
+    ]
+    (tmp_path / "IJPR").mkdir()
+    (tmp_path / "NRL").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+
+    def flaky_browser(channel: str, items: list[dict]):
+        if channel == "tf":
+            raise RuntimeError("Page.evaluate: Execution context was destroyed")
+        if channel == "wiley":
+            state.mark_downloaded(2, "wiley", "NRL/p2.pdf", "h2", 10, "ok")
+            return {"downloaded": 1, "stop_kind": "done"}
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    sched = DualTrackScheduler(
+        workspace=tmp_path,
+        papers=papers,
+        state=state,
+        emitter=emitter,
+        http_runner=lambda ch, items: {"downloaded": 0, "stop_kind": "done"},
+        browser_runner=flaky_browser,
+        no_wait=True,
+        interactive=False,
+    )
+    code = sched.run()
+    assert code == EXIT_OK
+    assert state.get_paper_state(2)["status"] == "downloaded"
+
+
+

@@ -217,6 +217,44 @@ class BatchEmitter:
                 return None
             return self._flush_locked()
 
+    def backfill_unemitted_pending(self, papers: list[dict[str, Any]]) -> int:
+        """Recover any downloaded/reused PDFs on disk with qa_status='pending' not yet in any QA batch."""
+        emitted_indices: set[int] = set()
+        if self.index_path.exists():
+            try:
+                idx_data = json.loads(self.index_path.read_text(encoding="utf-8"))
+                for entry in idx_data.get("batches", []):
+                    bpath = self.qa_dir / entry["file"]
+                    if bpath.exists():
+                        bdata = json.loads(bpath.read_text(encoding="utf-8"))
+                        for it in bdata.get("items", []):
+                            emitted_indices.add(int(it["index"]))
+            except Exception:
+                pass
+        with self._lock:
+            for it in self._buffer:
+                emitted_indices.add(int(it["index"]))
+
+        recovered = 0
+        for paper in papers:
+            idx = int(paper["index"])
+            if idx in emitted_indices:
+                continue
+            pstate = self.state.get_paper_state(idx)
+            if pstate.get("status") not in {"downloaded", "reused_local"}:
+                continue
+            if pstate.get("qa_status", "pending") != "pending":
+                continue
+            dest = self.workspace / paper["folder"] / paper["filename"]
+            if not dest.exists() or dest.stat().st_size < 15_000:
+                continue
+            data = dest.read_bytes()
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+            final_pages = pages if pages > 0 else int(pstate.get("pages") or 0)
+            self.record_landed(paper, dest, data, final_pages, ok, msg or pstate.get("verify_msg", ""))
+            recovered += 1
+        return recovered
+
     def _flush_locked(self) -> int:
         # Refresh index from disk in case qa-verdict updated reviewed flags concurrently
         if self.index_path.exists():

@@ -128,6 +128,7 @@ class ChinesePortalSpec:
     domain: str
     family: str  # "magtech" | "alljournals" | "sciengine" | "ijournals"
     journal_keywords: tuple[str, ...]
+    exclude_keywords: tuple[str, ...] = ()
     slider_guarded: bool = False
     workers: int = 3
     stream_deadline_sec: float = 120.0
@@ -175,6 +176,7 @@ CHINESE_OA_PORTALS: tuple[ChinesePortalSpec, ...] = (
         domain="iej.gdut.edu.cn",
         family="sciengine",
         journal_keywords=("工业工程", "gygc"),
+        exclude_keywords=("工业工程与管理",),
         workers=3,
     ),
     ChinesePortalSpec(
@@ -193,4 +195,6 @@ CHINESE_OA_PORTALS: tuple[ChinesePortalSpec, ...] = (
 )
 
 HTTP_TRACK_PUBLISHERS = frozenset({"springer", "cn_oa", "openalex_oa"})
-BROWSER_TRACK_ORDER = ("tf", "wiley", "sage", "elsevier", "ieee", "informs", "cnki")
+# Start cooldown-constrained (IEEE 18m, Elsevier 18m) & fast-probe (INFORMS -> OpenAlex) channels FIRST
+# so cooldown timers and OpenAlex background threads overlap with T&F / Wiley / SAGE / CNKI for free.
+BROWSER_TRACK_ORDER = ("ieee", "informs", "elsevier", "tf", "wiley", "sage", "cnki")

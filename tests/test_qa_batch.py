@@ -169,3 +169,34 @@ def test_apply_qa_verdict_quarantines_failed_and_raises_early_stop_at_two_failur
     assert state.get_paper_state(3)["status"] == "qa_failed"
     # Batch #1 is now reviewed, so qa-next reports no pending batches
     assert get_next_unreviewed_batch(tmp_path)["status"] == "waiting"
+
+
+def test_backfill_unemitted_pending_recovers_orphan_pdfs_into_qa_batches(tmp_path: Path, pdf_factory):
+    """Bug-4: Orphan PDFs on disk with qa_status='pending' not in any batch get backfilled on restart."""
+    papers = _make_papers(3)
+    (tmp_path / "EJOR").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+
+    # Paper 1 was already emitted in batch 1; Papers 2 & 3 landed on disk but missed batch emission
+    em1 = BatchEmitter(workspace=tmp_path, state=state, batch_size=1)
+    for p in papers:
+        data = pdf_factory(f"{p['title']}\nAuthors: {p['authors']}")
+        dest = tmp_path / "EJOR" / p["filename"]
+        dest.write_bytes(data)
+        state.mark_downloaded(p["index"], "elsevier", f"EJOR/{p['filename']}", f"h{p['index']}", 5, "ok")
+        if p["index"] == 1:
+            em1.record_landed(p, dest, data, 5, True, "ok")
+
+    # Restarted engine creates a fresh BatchEmitter and calls backfill_unemitted_pending()
+    em2 = BatchEmitter(workspace=tmp_path, state=state, batch_size=10)
+    recovered = em2.backfill_unemitted_pending(papers)
+    em2.flush_tail()
+
+    assert recovered == 2
+    b2 = tmp_path / ".cache" / "qa_batches" / "batch_002.json"
+    assert b2.exists()
+    import json
+
+    b2_data = json.loads(b2.read_text(encoding="utf-8"))
+    assert sorted(it["index"] for it in b2_data["items"]) == [2, 3]
+

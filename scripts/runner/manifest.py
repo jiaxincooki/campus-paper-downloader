@@ -42,6 +42,8 @@ def find_chinese_portal(
     j_low = (journal_info or "").lower()
     if j_low:
         for spec in CHINESE_OA_PORTALS:
+            if spec.exclude_keywords and any(ex.lower() in j_low for ex in spec.exclude_keywords):
+                continue
             if any(kw.lower() in j_low for kw in spec.journal_keywords):
                 return spec
     return None
@@ -61,13 +63,14 @@ def classify_publisher(
     p_url = (pdf_url or "").strip().lower()
     j = (journal_info or "").strip().lower()
 
+    # Explicit CNKI URL takes priority over journal-name OA portal matching (prevents misrouting kns.cnki.net links)
+    if ("cnki.net" in u or "cnki" in d or cnki_url) and not (p_url and "cnki.net" not in p_url):
+        return "cnki"
+
     # Check Chinese OA portals before generic DOI fallback (handles Chinese DOIs & iJournals slider guard)
     portal = find_chinese_portal(url=u, journal_info=journal_info, pdf_url=p_url)
     if portal is not None:
         return "cnki" if portal.slider_guarded else "cn_oa"
-
-    if "cnki.net" in u or "cnki" in d or cnki_url:
-        return "cnki"
 
     if d.startswith("10.1016/") or "sciencedirect.com" in u:
         return "elsevier"
