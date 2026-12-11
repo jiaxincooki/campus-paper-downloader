@@ -1,0 +1,136 @@
+"""TDD tests for canonical manifest normalization, routing, and local library reuse."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from runner.manifest import (
+    classify_publisher,
+    normalize_manifest,
+    reuse_from_local_libraries,
+    strip_pua,
+)
+
+
+def test_strip_pua_removes_founder_private_use_chars():
+    raw = "基于改进\ue003遗传算法的柔性作业车间\uf8ff调度研究"
+    assert strip_pua(raw) == "基于改进遗传算法的柔性作业车间调度研究"
+
+
+def test_classify_publisher_routes_western_and_chinese_sources():
+    assert classify_publisher(doi="10.1016/j.ejor.2024.01.001") == "elsevier"
+    assert classify_publisher(doi="10.1080/00207543.2024.12345") == "tf"
+    assert classify_publisher(doi="10.1007/s10479-024-0001-x") == "springer"
+    assert classify_publisher(doi="10.1002/nav.22100") == "wiley"
+    assert classify_publisher(doi="10.1109/TASE.2024.123456") == "ieee"
+    assert classify_publisher(doi="10.1111/j.1937-5956.2012.01399.x", journal_info="POM") == "sage"
+    assert classify_publisher(doi="10.1177/105914782412345") == "sage"
+    assert classify_publisher(doi="10.1287/ijoc.2024.0704") == "informs"
+    # Clean Chinese OA journal routes to cn_oa
+    assert classify_publisher(
+        title="基于深度强化学习的柔性作业车间调度方法",
+        journal_info="计算机集成制造系统, 2024",
+    ) == "cn_oa"
+    # Slider-guarded iJournals (控制理论与应用) MUST skip cn_oa and route straight to cnki
+    assert classify_publisher(
+        title="多目标柔性作业车间调度算法研究",
+        journal_info="控制理论与应用, 2023",
+        url="https://jcta.ijournals.cn/cta_cn/ch/reader/view_abstract.aspx?file_no=1",
+    ) == "cnki"
+    # Unknown Chinese journal without known OA portal defaults to cnki
+    assert classify_publisher(
+        title="基于遗传算法的装配调度问题研究",
+        journal_info="某中文普通期刊, 2022",
+    ) == "cnki"
+
+
+def test_normalize_manifest_deduplicates_filenames_and_creates_folders(tmp_path: Path):
+    raw_items = [
+        {
+            "title": "Flexible Job-Shop\ue003 Scheduling Algorithm",
+            "authors": "Zhang, Wei; Li, Ming",
+            "year": 2024,
+            "doi": "https://doi.org/10.1016/j.ejor.2024.01.001",
+            "folder": "EJOR",
+            "filename": "SameName",
+        },
+        {
+            "title": "Another Scheduling Study",
+            "authors": "Wang, Fang",
+            "year": "2023",
+            "doi": "10.1016/j.ejor.2023.05.002",
+            "folder": "EJOR",
+            "filename": "SameName.pdf",
+        },
+        {
+            "title": "面向装配车间的柔性调度算法",
+            "authors": "王强; 李磊",
+            "journal_info": "控制与决策, 2025",
+            "folder": "KZYJC",
+        },
+    ]
+
+    papers = normalize_manifest(raw_items, workspace=tmp_path)
+
+    assert len(papers) == 3
+    assert papers[0]["doi"] == "10.1016/j.ejor.2024.01.001"
+    assert papers[0]["lang"] == "en"
+    assert "\ue003" not in papers[0]["title"]
+    assert papers[0]["filename"] == "SameName.pdf"
+    assert papers[1]["filename"] == "SameName_2.pdf"
+    assert papers[2]["lang"] == "zh"
+    assert papers[2]["publisher"] == "cn_oa"
+    assert (tmp_path / "EJOR").is_dir()
+    assert (tmp_path / "KZYJC").is_dir()
+    assert (tmp_path / "download_reports").is_dir()
+
+
+def test_reuse_from_local_libraries_copies_verified_and_rejects_wrong_pdf(tmp_path: Path, pdf_factory):
+    lib_dir = tmp_path / "lab_library"
+    lib_dir.mkdir()
+    ws = tmp_path / "task_ws"
+    ws.mkdir()
+
+    # Valid matching PDF in local library
+    good_pdf = pdf_factory(
+        "Branch and Price Algorithm for Parallel Machine Scheduling\n"
+        "Author: Wei Zhang, Ming Li\n"
+        "Abstract: We propose an exact branch-and-price algorithm for parallel machine scheduling."
+    )
+    (lib_dir / "2024_COR_Branch_and_Price_Algorithm_for_Parallel_Machine_Scheduling.pdf").write_bytes(good_pdf)
+
+    # Wrong PDF with deceptive filename in local library
+    wrong_pdf = pdf_factory(
+        "Quantum Mechanics in Superconducting Materials\n"
+        "Author: Alice Smith\n"
+        "Abstract: Totally unrelated physics study."
+    )
+    (lib_dir / "Exact_Benders_Decomposition_for_Flow_Shop.pdf").write_bytes(wrong_pdf)
+
+    papers = normalize_manifest(
+        [
+            {
+                "index": 1,
+                "title": "Branch and Price Algorithm for Parallel Machine Scheduling",
+                "authors": "Wei Zhang; Ming Li",
+                "doi": "10.1016/j.cor.2024.106001",
+                "folder": "COR",
+                "filename": "p1.pdf",
+            },
+            {
+                "index": 2,
+                "title": "Exact Benders Decomposition for Flow Shop",
+                "authors": "Bob Chen",
+                "doi": "10.1016/j.cor.2024.106002",
+                "folder": "COR",
+                "filename": "p2.pdf",
+            },
+        ],
+        workspace=ws,
+    )
+
+    reused = reuse_from_local_libraries(papers, workspace=ws, library_dirs=[lib_dir])
+
+    assert list(reused.keys()) == [1]
+    assert (ws / "COR" / "p1.pdf").exists()
+    assert not (ws / "COR" / "p2.pdf").exists()
