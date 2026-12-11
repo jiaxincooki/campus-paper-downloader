@@ -221,28 +221,68 @@ def parse_docx(path: Path) -> list[dict[str, Any]]:
     return papers
 
 
+def _row_to_paper(norm: dict[str, str], idx: int) -> dict[str, Any]:
+    journal_info = (
+        norm.get("journal_info")
+        or norm.get("期刊")
+        or norm.get("来源")
+        or norm.get("来源期刊")
+        or norm.get("journal")
+        or ""
+    )
+    raw_url = norm.get("url") or norm.get("link") or norm.get("doi或链接") or norm.get("链接") or ""
+    doi = extract_doi(norm.get("doi") or raw_url or journal_info)
+    title = (
+        norm.get("title")
+        or norm.get("标题")
+        or norm.get("篇名")
+        or norm.get("题名")
+        or norm.get("论文标题")
+        or ""
+    )
+    authors = norm.get("authors") or norm.get("author") or norm.get("作者") or ""
+    year = norm.get("year") or norm.get("年份") or norm.get("出版年") or ""
+    rel_path = norm.get("relative_path") or norm.get("相对路径") or ""
+    rel_folder, rel_fname = "", ""
+    if rel_path and ("/" in rel_path or "\\" in rel_path):
+        rp = Path(rel_path.replace("\\", "/"))
+        rel_folder = rp.parent.as_posix().strip("./")
+        rel_fname = rp.name
+    folder = (
+        norm.get("folder")
+        or norm.get("保存到文件夹")
+        or rel_folder
+        or norm.get("journal_folder")
+        or norm.get("类别")
+        or norm.get("journal")
+        or "downloaded_papers"
+    )
+    fname = norm.get("filename") or norm.get("保存文件名") or rel_fname or title or doi.replace("/", "_")
+    raw_idx = norm.get("index") or norm.get("序号") or ""
+    return {
+        "index": int(raw_idx) if raw_idx.isdigit() else idx,
+        "title": title,
+        "authors": authors,
+        "year": year,
+        "journal_info": journal_info,
+        "url": raw_url if raw_url.startswith("http") else (f"https://doi.org/{doi}" if doi else ""),
+        "doi": doi,
+        "filename": sanitize_filename(fname, f"paper_{idx}"),
+        "folder": folder,
+        "publisher": publisher_from_doi(doi),
+    }
+
+
 def parse_csv(path: Path) -> list[dict[str, Any]]:
     papers: list[dict[str, Any]] = []
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for idx, row in enumerate(reader, 1):
             norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
-            doi = extract_doi(norm.get("doi") or norm.get("url") or norm.get("link") or "")
-            title = norm.get("title") or norm.get("标题") or ""
-            authors = norm.get("authors") or norm.get("author") or norm.get("作者") or ""
-            folder = norm.get("folder") or norm.get("journal") or norm.get("保存到文件夹") or "downloaded_papers"
-            fname = norm.get("filename") or norm.get("保存文件名") or title or doi.replace("/", "_")
-            papers.append({
-                "index": int(norm["index"]) if norm.get("index", "").isdigit() else idx,
-                "title": title,
-                "authors": authors,
-                "journal_info": norm.get("journal_info") or norm.get("期刊") or "",
-                "url": norm.get("url") or (f"https://doi.org/{doi}" if doi else ""),
-                "doi": doi,
-                "filename": sanitize_filename(fname, f"paper_{idx}"),
-                "folder": folder,
-                "publisher": publisher_from_doi(doi),
-            })
+            p = _row_to_paper(norm, idx)
+            if not p["doi"] and not p["title"]:
+                continue
+            papers.append(p)
     return papers
 
 
@@ -283,24 +323,10 @@ def parse_xlsx(path: Path) -> list[dict[str, Any]]:
     papers: list[dict[str, Any]] = []
     for idx, r in enumerate(rows[1:], 1):
         row = {headers[k]: str(r[k] or "").strip() for k in range(min(len(headers), len(r)))}
-        doi = extract_doi(row.get("doi") or row.get("url") or row.get("link") or "")
-        title = row.get("title") or row.get("标题") or ""
-        if not doi and not title:
+        p = _row_to_paper(row, idx)
+        if not p["doi"] and not p["title"]:
             continue
-        authors = row.get("authors") or row.get("author") or row.get("作者") or ""
-        folder = row.get("folder") or row.get("journal") or row.get("保存到文件夹") or "downloaded_papers"
-        fname = row.get("filename") or row.get("保存文件名") or title or doi.replace("/", "_")
-        papers.append({
-            "index": int(row["index"]) if row.get("index", "").isdigit() else idx,
-            "title": title,
-            "authors": authors,
-            "journal_info": row.get("journal_info") or row.get("期刊") or "",
-            "url": row.get("url") or (f"https://doi.org/{doi}" if doi else ""),
-            "doi": doi,
-            "filename": sanitize_filename(fname, f"paper_{idx}"),
-            "folder": folder,
-            "publisher": publisher_from_doi(doi),
-        })
+        papers.append(p)
     return papers
 
 
@@ -1411,7 +1437,7 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
 # Entrypoint
 # ---------------------------------------------------------------------------
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, Any]]:
     parser = argparse.ArgumentParser(description="Campus Paper Downloader CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1461,13 +1487,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann.add_argument("--output", required=True, help="Output annotated .docx path")
     p_ann.add_argument("--marker", default="（无法下载）", help="Marker appended to undownloaded entries")
 
-    return parser
+    extra_dispatch: dict[str, Any] = {}
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    sys.modules.setdefault("campus_dl", sys.modules[__name__])
+    try:
+        from runner.pipeline import register_v2_subcommands
+
+        extra_dispatch = register_v2_subcommands(sub)
+    except ImportError:
+        pass
+
+    return parser, extra_dispatch
 
 
 def main() -> None:
-    parser = build_parser()
+    parser, extra_dispatch = build_parser()
     args = parser.parse_args()
-    dispatch = {
+    dispatch: dict[str, Any] = {
         "diagnose": cmd_diagnose,
         "parse": cmd_parse,
         "resolve-pii": cmd_resolve_pii,
@@ -1477,8 +1515,11 @@ def main() -> None:
         "report": cmd_report,
         "annotate-docx": cmd_annotate_docx,
     }
+    dispatch.update(extra_dispatch)
     try:
         dispatch[args.command](args)
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)

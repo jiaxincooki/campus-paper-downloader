@@ -130,14 +130,14 @@ def normalize_manifest(
             idx = next_auto_idx
         used_indices.add(idx)
 
-        title = strip_pua(item.get("title") or item.get("标题") or "")
+        title = strip_pua(item.get("title") or item.get("标题") or item.get("篇名") or item.get("题名") or "")
         authors = strip_pua(item.get("authors") or item.get("author") or item.get("作者") or "")
-        year = strip_pua(str(item.get("year") or item.get("年份") or ""))
-        journal_info = strip_pua(item.get("journal_info") or item.get("journal") or item.get("期刊") or "")
-        raw_url = strip_pua(item.get("url") or item.get("link") or "")
+        year = strip_pua(str(item.get("year") or item.get("年份") or item.get("出版年") or ""))
+        journal_info = strip_pua(item.get("journal_info") or item.get("journal") or item.get("期刊") or item.get("来源") or "")
+        raw_url = strip_pua(item.get("url") or item.get("link") or item.get("DOI或链接") or "")
         pdf_url = strip_pua(item.get("pdf_url") or "")
         cnki_url = strip_pua(item.get("cnki_url") or "")
-        doi = campus_dl.extract_doi(strip_pua(item.get("doi") or "") or raw_url or pdf_url)
+        doi = campus_dl.extract_doi(strip_pua(item.get("doi") or "") or raw_url or pdf_url or journal_info)
         url = raw_url or (f"https://doi.org/{doi}" if doi else "")
 
         raw_folder = strip_pua(item.get("folder") or item.get("保存到文件夹") or item.get("journal") or "downloaded_papers")

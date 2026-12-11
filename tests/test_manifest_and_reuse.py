@@ -134,3 +134,25 @@ def test_reuse_from_local_libraries_copies_verified_and_rejects_wrong_pdf(tmp_pa
     assert list(reused.keys()) == [1]
     assert (ws / "COR" / "p1.pdf").exists()
     assert not (ws / "COR" / "p2.pdf").exists()
+
+
+def test_parse_csv_supports_chinese_academic_column_aliases(tmp_path: Path):
+    import campus_dl
+
+    csv_path = tmp_path / "real_style.csv"
+    csv_path.write_text(
+        "编号,类别,年份,期刊,篇名,作者,DOI或链接,相对路径\n"
+        'L001,英文_AJSP,2024,IJPR,Modified memetic algorithm for AJSP,"Zhiyong Ba; Yiping Yuan",https://doi.org/10.1080/00207543.2024.2313087,01_英文_AJSP/ba_2024.pdf\n'
+        'L002,英文_AJSP,2023,"CMES (DOI: 10.1016/j.caie.2023.109001)",Integrated Scheduling Algorithm,"Zhiqiang Xie",,01_英文_AJSP/xie_2023.pdf\n',
+        encoding="utf-8-sig",
+    )
+    raw = campus_dl.parse_csv(csv_path)
+    papers = normalize_manifest(raw, workspace=tmp_path)
+    assert papers[0]["title"] == "Modified memetic algorithm for AJSP"
+    assert papers[0]["doi"] == "10.1080/00207543.2024.2313087"
+    assert papers[0]["publisher"] == "tf"
+    assert papers[0]["folder"] == "01_英文_AJSP"
+    assert papers[0]["filename"] == "ba_2024.pdf"
+    assert papers[1]["doi"] == "10.1016/j.caie.2023.109001"
+    assert papers[1]["publisher"] == "elsevier"
+

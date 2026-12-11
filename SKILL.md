@@ -1,31 +1,91 @@
 ---
 name: campus-paper-downloader
 description: >-
-  Batch-download authentic academic PDFs on a campus network from task lists
-  (.docx, .csv, .xlsx, or DOI lists) or CNKI (中国知网) search tasks using the
-  user's real Chrome session via Chrome DevTools MCP, publisher bulk/direct
-  endpoints (Elsevier ScienceDirect official pdf-token + sdfe/pdf/download ZIP,
-  Taylor & Francis /doi/pdf/, Springer Nature /content/pdf/, Wiley
-  /doi/pdfdirect/, IEEE Xplore two-step stamp.jsp + iframe, SAGE China mirror,
-  and CNKI staggered multi-tab same-page #pdfDown navigation), strict local
-  first-3-page content verification (pypdf + PyMuPDF CJK fallback + ASCII-folded
-  author check), and polite rate-limit/quota scheduling. Includes preflight
-  campus IP, DNS/QUIC, and proxy split-routing checks (v2rayN/Clash DIRECT
-  rules). Use whenever the user asks to bulk-download English or Chinese CNKI
-  papers from a checklist, DOI list, or Word/Excel task file under campus
-  network or university library access.
+  Batch-download authentic academic PDFs on a campus network from ANY task document
+  (.docx, .csv, .xlsx, .pdf reference lists, pasted text, or CNKI tasks) using the
+  v2.0 hybrid streaming pipeline: AI exports a canonical manifest.json, then runs
+  the deterministic dual-track Python engine (`campus_dl.py engine`, Playwright CDP
+  direct to the user's real Chrome with 3 MiB chunked WebSocket transfer—zero LNA
+  prompts, zero MCP frame crashes—running in parallel with pure-HTTP Springer /
+  Chinese official OA / OpenAlex workers) while a persistent `flash` QA subagent
+  checks every 10 landed PDFs via `qa-next` / `qa-verdict` (with automatic Page-1
+  PNG thumbnails for scanned PDFs, SHA-256 dedup, and early-stop quarantine).
+  100% backward-compatible with v1.6 `serve` + Chrome DevTools MCP / Console modes.
 ---
 
-# Campus Paper Downloader
+# Campus Paper Downloader (v2.0 Hybrid Engine + Streaming 10-Paper QA)
 
 Streamlined, compliant workflow for batch-downloading authentic publisher PDFs
 on a university campus network without disturbing the user's normal browsing,
-while strictly verifying every downloaded file's first 3 pages before saving.
+while strictly verifying every downloaded file across pages 1–3 via a streaming
+10-paper QA pipeline.
 
-## Overview
+## Primary Workflow (v2.0 — Fastest & Default)
+
+Use this **4-stage hybrid pipeline** by default whenever the user drops any task
+document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists):
+
+1. **Stage 1 — AI Normalizes Arbitrary Input -> Canonical `manifest.json`**
+   - Read the user's input document (for clean structured `.docx`/`.csv`/`.xlsx`/`.txt`,
+     pass it directly; for messy/free-form documents, extract a clean JSON array of
+     `{title, authors, year, journal_info, doi, url, pdf_url, cnki_url, folder, filename}`).
+   - Initialize Git in the isolated `<WORKSPACE>` (ignore `*.pdf`, `*.part`, `.cache/`)
+     and commit the original input file as a backup checkpoint.
+   - Run `prepare-manifest` (strips Founder PUA chars, deduplicates filenames, routes
+     slider-guarded Chinese portals straight to CNKI, and optionally reuses verified
+     PDFs from existing lab libraries in milliseconds):
+     ```powershell
+     uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" prepare-manifest `
+       --input "<RAW_INPUT_OR_JSON>" `
+       --workspace "<WORKSPACE>" `
+       [--local-library "<EXISTING_LAB_LIBRARY_DIR>"]
+     ```
+2. **Stage 2 — Launch Dual-Track Python Engine + Persistent `flash` 10-Paper QA Subagent in Parallel**
+   - Start the deterministic Python engine (`campus_dl.py engine`) in background:
+     ```powershell
+     uv run --project "<SKILL_DIR>" python -u "<SKILL_DIR>/scripts/campus_dl.py" engine `
+       --manifest "<WORKSPACE>/.cache/manifest.json" `
+       --workspace "<WORKSPACE>" `
+       --batch-size 10
+     ```
+     - **Why this beats turn-by-turn MCP scripting**: Connects directly to the user's
+       real desktop Chrome via Playwright CDP (auto-discovers `127.0.0.1:9222` AND
+       Chrome 136+ `DevToolsActivePort`, **never downloads Chromium**), transfers
+       Elsevier 25-PII ZIPs & PDFs over CDP WebSocket in 3 MiB slices (**eliminating
+       Chrome 142+ LNA prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**),
+       runs pure-HTTP channels (`springer`, `cn_oa`, `openalex_oa`) in parallel with
+       single-owner Chrome channels (`tf`, `wiley`, `sage`, `elsevier`, `ieee`, `informs`,
+       `cnki`), rotates automatically around 18-minute cooldowns, and emits an atomic
+       QA batch packet `.cache/qa_batches/batch_NNN.json` every **10 landed PDFs**
+       (pre-rendering Page-1 PNG thumbnails via PyMuPDF for any scanned/low-text/borderline file).
+   - **Immediately in the same turn**, spawn 1 persistent `self` subagent with
+     `Model: "flash"` (`Role: "Streaming 10-Paper PDF QA Auditor"`):
+     - Loop: run `uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" qa-next --workspace "<WORKSPACE>"`.
+     - When `status == "ready"`: audit all items in the 10-paper batch (verify title,
+       authors—strict Page-1 author match for Chinese PDFs, page count, `duplicate_of_index == null`;
+       visually inspect `thumbnail_path` via `read_file` whenever `needs_visual == true`),
+       then commit the verdict:
+       ```powershell
+       uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" qa-verdict `
+         --workspace "<WORKSPACE>" --batch <BATCH_ID> --pass-all [--fail "<idx>:<reason>,..."]
+       ```
+       - Any failed PDF is atomically moved to `.cache/quarantine/` and marked `qa_failed` for re-download.
+       - If >= 2 PDFs fail in one batch, `qa-verdict` writes `.cache/qa_stop_signal.json` to halt the engine immediately and prevent systemic bad downloads; notify the coordinator immediately via `send_message`.
+     - When `status == "waiting"`: pause asynchronously via `schedule(DurationSeconds=20)` (never shell `sleep`) and poll `qa-next` again.
+     - When `status == "all_done"`: report final zero-defect sign-off (`0 unverified / 0 disputed / 0 duplicate SHA-256`) to the coordinator.
+3. **Stage 3 — Handle Engine Exit Codes Cleanly**
+   - **Exit `0`**: All runnable channels completed; wait for the `flash` QA subagent's final sign-off.
+   - **Exit `42` (`BLOCKED_HUMAN`)**: Read `<WORKSPACE>/.cache/blocked.json`. The engine has already brought the challenge Chrome tab to the foreground (or reported Chrome CDP is not enabled). Tell the user the exact one-click verification needed; once they confirm, re-run the exact same `campus_dl.py engine` command (disk + `.cache/run_state.json` resume seamlessly).
+   - **Exit `43` (`COOLING_OR_QUOTA`)**: All remaining channels are cooling (`--no-wait`) or ScienceDirect hit its UTC daily `HTTP 204` cap. Report exact `resume_after_utc` from `.cache/run_state.json`.
+   - **Exit `44` (`QA_EARLY_STOP`)**: Read `.cache/qa_stop_signal.json` & inspect `.cache/quarantine/`. Resolve the root cause before resuming with `--clear-qa-stop`.
+4. **Stage 4 — Long-Tail Fallback & Final Delivery**
+   - Inspect `download_reports/remaining.csv`: only obscure non-standard publishers outside the fixed engine need manual/AI Chrome fallback or OpenAlex OA lookup.
+   - After QA sign-off, run `audit`, `report`, and (if source was `.docx`) `annotate-docx`.
+
+## Overview (Publisher Channels & Legacy Compatibility)
 
 This skill replaces slow, error-prone manual clicking or noisy open-web scraping
-with a clean campus-network pipeline:
+with a clean campus-network pipeline (supporting both the **v2.0 automated Python CDP engine** above and **v1.6 `serve` + Chrome DevTools MCP / Manual F12 Console fallback**):
 
 1. **Git backup + isolated task directories** — never touch the original task
    file and **never mix separate task lists into one folder**; initialize Git
@@ -381,6 +441,21 @@ See `scripts/campus_dl.py --help` or `<subcommand> --help`. Every subcommand
 writes JSON/CSV/DOCX output to files and prints only concise progress lines to
 stdout:
 
+- `prepare-manifest`: Normalizes any AI-exported `.json` or `.docx`/`.csv`/`.xlsx`/`.txt`
+  into canonical `.cache/manifest.json` (strips Founder PUA chars, routes Chinese OA vs CNKI,
+  deduplicates filenames, and optionally reuses verified PDFs from `--local-library`).
+- `engine`: **v2.0 dual-track automated runner** — runs pure-HTTP channels (`springer`,
+  `cn_oa`, `openalex_oa`) in parallel with single-owner Playwright CDP Chrome channels
+  (`tf`, `wiley`, `sage`, `elsevier` 25-PII ZIP, `ieee` 2-step, `informs` probe, `cnki`
+  multi-tab collector), uses 3 MiB WebSocket chunked transfer (zero LNA prompts, zero MCP
+  frame limits), rotates around cooldowns, persists `.cache/run_state.json`, emits 10-paper
+  QA batches (`.cache/qa_batches/batch_NNN.json`), and exits cleanly with `0` / `42` (human)
+  / `43` (cooling or UTC 204) / `44` (QA early-stop). Supports `--interactive` for direct
+  terminal use without an AI agent.
+- `qa-next`: Returns the next unreviewed streaming QA batch JSON (with Page-1 excerpts,
+  SHA-256 duplicate flags, and PyMuPDF Page-1 PNG thumbnails for scanned/borderline PDFs).
+- `qa-verdict`: Records per-batch QA sign-off, atomically quarantines failed PDFs into
+  `.cache/quarantine/`, and raises `.cache/qa_stop_signal.json` when >= 2 files fail in a batch.
 - `diagnose`: Checks outbound IP/ISP, proxy settings, publisher DNS (IPv4/IPv6),
   and TCP 443 connectivity; flags both proxy-hijack and bare-campus DNS/QUIC
   issues in seconds.

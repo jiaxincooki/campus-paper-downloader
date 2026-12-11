@@ -1,7 +1,7 @@
-# 校园网正版论文批量下载工具与 Skill 使用教程
+# 校园网正版论文批量下载工具与 Skill 使用教程（v2.0）
 
 这是一套完全通用、不限高校、零个人隐私硬编码的**校园网批量下载正版论文工作流**。
-它同时支持 **AI Agent Skill 一键调用** 和 **纯手工 Chrome 控制台 + Python 脚本运行** 两种方式，所有下载均走各出版社对高校校园网开放的官方通道，并对每篇 PDF 自动执行**前三页正文（标题 + 作者 + 页数）严格校验**，杜绝下错文章、混入 PPT 或空壳文件。
+v2.0 全新升级为 **“AI 智能体标准化 + 固定 Python 双轨高速引擎（Playwright CDP 直连本机 Chrome）+ 每 10 篇 `flash` 子智能体流式质检”** 架构，同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均走各出版社对高校校园网开放的官方通道，并对每篇 PDF 自动执行**前三页正文（标题 + 作者 + 页数）+ SHA-256 查重严格校验**，杜绝下错文章、混入 PPT 或空壳文件。
 
 ---
 
@@ -9,13 +9,43 @@
 
 ```text
 campus-paper-downloader/
-├── SKILL.md                          # AI Agent 技能说明书（Antigravity / Claude Code / Codex 自动读取）
-├── README.md                         # 本文件：手把手使用指南与各出版商实测配额参考
+├── pyproject.toml                    # uv 依赖清单（pypdf / pymupdf / certifi / playwright / openpyxl）
+├── SKILL.md                          # AI Agent 技能说明书（v2.0 混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
+├── README.md                         # 本文件：使用指南与各出版商实测配额参考
 ├── scripts/
-│   └── campus_dl.py                  # 独立通用 CLI（支持 diagnose / parse / resolve-pii / resolve-ieee / serve / audit / report / annotate-docx）
+│   ├── campus_dl.py                  # 主入口 CLI（v2.0: prepare-manifest / engine / qa-next / qa-verdict；保留全部 v1.6 子命令）
+│   └── runner/                       # v2.0 双轨自动化引擎（HTTP 并发 + Playwright CDP 直连 Chrome 3MiB 分片 + 冷却轮转 + 10 篇流式质检包）
+├── tests/                            # 自动化单元与端到端集成测试套件（pytest）
+├── docs/superpowers/                 # v2.0 设计规格书与实施计划
 └── references/
-    ├── publisher_playbooks.md        # Elsevier / T&F / Springer / Wiley / IEEE / SAGE 通道脚本与配额细则
+    ├── publisher_playbooks.md        # Elsevier / T&F / Springer / Wiley / IEEE / SAGE / 知网通道脚本与配额细则
     └── proxy_routing_guide.md        # 校园网开梯子/TUN 时如何给出版社加 DIRECT 直连分流
+```
+
+---
+
+## v2.0 最优最快使用方式：AI 导清单 + Python 引擎高速下 + 每 10 篇子智能体边下边检
+
+### 为什么 v2.0 更快、更稳、更省 Token？
+1. **任意格式文档通吃**：Word、Excel、CSV、PDF 参考文献表或随便粘贴的文字，由 AI 看懂后统一导出标准 `manifest.json`（可选 `--local-library` 先秒级复用课题组本地已有 PDF）。
+2. **彻底告别 LNA 弹窗、MCP 8MB 断连和 Node.js 依赖**：`campus_dl.py engine` 用轻量 `playwright` 客户端通过 CDP **直接连你桌面的真实 Chrome**（自动兼容 `--remote-debugging-port=9222` 和 Chrome 136+ `chrome://inspect/#remote-debugging`，**不需要下载 Chromium 浏览器内核**），按 3 MiB 分片直接经 WebSocket 把 PDF/ZIP 传回 Python 内存校验落盘。
+3. **双轨并行 + 冷却轮转**：Springer 与中文期刊官网 OA 走纯 HTTP 并发直下（连 Chrome 都不需要开），与此同时真实 Chrome 轨并行跑 Elsevier 25 篇打包 ZIP / T&F / Wiley / IEEE / SAGE / 知网；IEEE 或 Elsevier 冷却 18 分钟时自动切去跑其他不冲突的出版社，遇 `HTTP 204` 次日配额立即存档止损。
+4. **每落盘 10 篇自动触发 `flash` 子智能体核验**：引擎每落盘 10 篇吐出一份质检小包（含首页正文摘要、SHA-256 查重标记，扫描版/存疑篇自动用 PyMuPDF 渲染好第 1 页 PNG 缩略图），常驻 `flash` 子智能体同步抽检；一旦单批发现 ≥2 篇错篇自动隔离并触发早停（退出码 `44`），杜绝“下完几百篇才发现全下错”。
+
+### 独立终端一键直跑（无需打开 AI 客户端也可直接复用）
+
+```powershell
+# 1. 开启 Chrome 远程调试（二选一）：
+#    - Chrome 136+：地址栏打开 chrome://inspect/#remote-debugging 勾选开启
+#    - 通用方式：chrome.exe --remote-debugging-port=9222
+
+# 2. 在任务文件夹执行一条命令从头跑到尾（--interactive 遇验证码会弹前台并等你按回车继续）：
+uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
+  python "D:\Dev\Workspace\campus-paper-downloader\scripts\campus_dl.py" engine `
+  --manifest ".\论文清单.docx" `
+  --workspace "." `
+  --interactive
+# 可选：加 --local-library "E:\Archive\...\总库" 先秒级复用已有论文；加 --no-wait 遇 18 分钟冷却直接存档退出
 ```
 
 ---

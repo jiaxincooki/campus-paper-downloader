@@ -1,0 +1,447 @@
+"""End-to-end v2.0 CLI subcommands: prepare-manifest, engine, qa-next, qa-verdict."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import campus_dl
+from .browser import PlaywrightCDPClient, discover_cdp_endpoint
+from .browser_channels import (
+    run_cnki_batch,
+    run_elsevier_batch,
+    run_ieee_batch,
+    run_informs_probe_or_batch,
+    run_sage_batch,
+    run_tf_batch,
+    run_wiley_batch,
+)
+from .config import (
+    BROWSER_TRACK_ORDER,
+    DEFAULT_QA_BATCH_SIZE,
+    EXIT_BLOCKED_HUMAN,
+    EXIT_OK,
+    EXIT_QA_EARLY_STOP,
+)
+from .http_channels import ChineseOAPortalChannel, OpenAlexOAChannel, SpringerDirectChannel
+from .manifest import normalize_manifest, reuse_from_local_libraries
+from .qa_batch import (
+    BatchEmitter,
+    apply_qa_verdict,
+    clear_qa_stop_signal,
+    get_next_unreviewed_batch,
+    has_qa_stop_signal,
+)
+from .scheduler import DualTrackScheduler
+from .state import RunState
+
+
+def _load_raw_items(input_path: Path) -> list[dict[str, Any]]:
+    ext = input_path.suffix.lower()
+    if ext == ".json":
+        raw = json.loads(input_path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            for key in ("papers", "items", "entries", "manifest"):
+                if isinstance(raw.get(key), list):
+                    return raw[key]
+            raise RuntimeError(f"JSON object in {input_path} must contain a list under 'papers'/'items'")
+        if not isinstance(raw, list):
+            raise RuntimeError(f"JSON manifest in {input_path} must be a list of paper objects")
+        return raw
+    if ext == ".docx":
+        return campus_dl.parse_docx(input_path)
+    if ext == ".csv":
+        return campus_dl.parse_csv(input_path)
+    if ext in (".xlsx", ".xlsm"):
+        return campus_dl.parse_xlsx(input_path)
+    if ext == ".txt":
+        return campus_dl.parse_txt(input_path)
+    raise RuntimeError(f"Unsupported input format: {ext} (supported: .json, .docx, .csv, .xlsx, .txt)")
+
+
+def cmd_prepare_manifest(args: argparse.Namespace) -> None:
+    inp = Path(args.input)
+    ws = Path(args.workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    out = Path(args.output) if args.output else (ws / ".cache" / "manifest.json")
+
+    raw_items = _load_raw_items(inp)
+    if not raw_items:
+        raise RuntimeError(f"No paper entries found in {inp}")
+
+    papers = normalize_manifest(raw_items, workspace=ws, create_dirs=True)
+    campus_dl.write_json(papers, out)
+
+    state = RunState.load_or_init(ws, papers)
+    reused_count = 0
+    lib_dirs = [Path(p) for p in (args.local_library or []) if p]
+    if lib_dirs:
+        reused = reuse_from_local_libraries(papers, workspace=ws, library_dirs=lib_dirs)
+        for idx, info in reused.items():
+            state.mark_downloaded(
+                index=idx,
+                channel="local_library",
+                rel_path=info["rel_path"],
+                sha256=info["sha256"],
+                pages=info["pages"],
+                verify_msg=info["verify_msg"],
+                status="reused_local",
+            )
+        reused_count = len(reused)
+
+    by_pub = Counter(p["publisher"] for p in papers)
+    print(f"Success! Prepared canonical manifest ({len(papers)} papers) -> {out}")
+    print(f"  By publisher: {dict(by_pub)} | reused_local={reused_count}")
+
+
+def _ensure_elsevier_piis(
+    papers: list[dict[str, Any]],
+    manifest_path: Path,
+    pii_path: Path,
+    skip_resolve: bool,
+) -> dict[str, str]:
+    existing: dict[str, str] = {}
+    if pii_path.exists():
+        try:
+            existing = json.loads(pii_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    if skip_resolve:
+        return existing
+    need = [p for p in papers if p.get("publisher") == "elsevier" and p.get("doi") and p["doi"] not in existing]
+    if not need:
+        return existing
+    ns = argparse.Namespace(
+        papers=str(manifest_path),
+        output=str(pii_path),
+        limit=0,
+        batch_size=40,
+        mailto="campus-paper-downloader@example.org",
+    )
+    campus_dl.cmd_resolve_pii(ns)
+    if pii_path.exists():
+        return json.loads(pii_path.read_text(encoding="utf-8"))
+    return existing
+
+
+def _ensure_ieee_arnumbers(
+    papers: list[dict[str, Any]],
+    manifest_path: Path,
+    ieee_path: Path,
+    skip_resolve: bool,
+) -> dict[str, str]:
+    existing: dict[str, str] = {}
+    if ieee_path.exists():
+        try:
+            existing = json.loads(ieee_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    if skip_resolve:
+        return existing
+    need = [p for p in papers if p.get("publisher") == "ieee" and p.get("doi") and p["doi"] not in existing]
+    if not need:
+        return existing
+    ns = argparse.Namespace(
+        papers=str(manifest_path),
+        output=str(ieee_path),
+        limit=0,
+    )
+    campus_dl.cmd_resolve_ieee(ns)
+    if ieee_path.exists():
+        return json.loads(ieee_path.read_text(encoding="utf-8"))
+    return existing
+
+
+def _write_blocked_cdp(workspace: Path, reason: str) -> None:
+    campus_dl.write_json(
+        {
+            "timestamp_utc": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "channel": "chrome_cdp",
+            "reason": reason,
+            "tab_url": "",
+            "action_required": (
+                "Open Chrome with --remote-debugging-port=9222 or enable chrome://inspect/#remote-debugging "
+                "(Chrome 136+), then re-run engine."
+            ),
+        },
+        workspace / ".cache" / "blocked.json",
+    )
+
+
+def cmd_engine(args: argparse.Namespace) -> None:
+    ws = Path(args.workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    inp = Path(args.manifest)
+    manifest_path = ws / ".cache" / "manifest.json"
+
+    if getattr(args, "clear_qa_stop", False):
+        clear_qa_stop_signal(ws)
+
+    if has_qa_stop_signal(ws):
+        print("STOPPED (code 44): QA early-stop signal active (.cache/qa_stop_signal.json). Pass --clear-qa-stop after resolving.")
+        sys.exit(EXIT_QA_EARLY_STOP)
+
+    raw_items = _load_raw_items(inp)
+    papers = normalize_manifest(raw_items, workspace=ws, create_dirs=True)
+    campus_dl.write_json(papers, manifest_path)
+
+    state = RunState.load_or_init(ws, papers)
+    state.reconcile_disk(ws, papers)
+    emitter = BatchEmitter(workspace=ws, state=state, batch_size=args.batch_size)
+
+    # Optional local library reuse
+    lib_dirs = [Path(p) for p in (args.local_library or []) if p]
+    if lib_dirs:
+        reused = reuse_from_local_libraries(papers, workspace=ws, library_dirs=lib_dirs)
+        for idx, info in reused.items():
+            paper_obj = next((p for p in papers if p["index"] == idx), None)
+            state.mark_downloaded(
+                index=idx,
+                channel="local_library",
+                rel_path=info["rel_path"],
+                sha256=info["sha256"],
+                pages=info["pages"],
+                verify_msg=info["verify_msg"],
+                status="reused_local",
+            )
+            if paper_obj is not None:
+                emitter.record_landed(paper_obj, info["path"], info["bytes"], info["pages"], True, info["verify_msg"])
+
+    allowed_channels: set[str] | None = None
+    if args.publishers:
+        allowed_channels = {x.strip().lower() for x in args.publishers.split(",") if x.strip()}
+
+    pending = state.pending_by_channel(papers)
+    if allowed_channels:
+        pending = {k: v for k, v in pending.items() if k in allowed_channels}
+
+    pii_map: dict[str, str] = {}
+    ieee_map: dict[str, str] = {}
+    if pending.get("elsevier"):
+        pii_map = _ensure_elsevier_piis(
+            papers, manifest_path, ws / ".cache" / "elsevier_piis.json", skip_resolve=args.skip_resolve
+        )
+    if pending.get("ieee"):
+        ieee_map = _ensure_ieee_arnumbers(
+            papers, manifest_path, ws / ".cache" / "ieee_arnumbers.json", skip_resolve=args.skip_resolve
+        )
+
+    # Connect to Chrome CDP lazily ONLY if browser-track channels are needed
+    needs_chrome = any(pending.get(ch) for ch in BROWSER_TRACK_ORDER) or bool(pending.get("cn_oa"))
+    browser_client: PlaywrightCDPClient | None = None
+
+    def _ensure_browser() -> PlaywrightCDPClient | None:
+        nonlocal browser_client
+        if browser_client is not None:
+            return browser_client
+        cdp_url = discover_cdp_endpoint(explicit_url=args.cdp_url or "")
+        if not cdp_url:
+            return None
+        client = PlaywrightCDPClient(cdp_url=cdp_url)
+        try:
+            client.connect()
+        except Exception:
+            return None
+        browser_client = client
+        return browser_client
+
+    # Eagerly verify Chrome if browser channels are already queued up-front
+    has_initial_browser = any(pending.get(ch) for ch in BROWSER_TRACK_ORDER)
+    if has_initial_browser and _ensure_browser() is None:
+        _write_blocked_cdp(ws, f"chrome_cdp_unreachable:{args.cdp_url or 'auto'}")
+        state.set_engine_status("blocked_human")
+        emitter.flush_tail()
+        print(
+            "BLOCKED (code 42): Could not connect to desktop Chrome CDP. "
+            "Enable chrome://inspect/#remote-debugging (Chrome 136+) or start Chrome with --remote-debugging-port=9222."
+        )
+        sys.exit(EXIT_BLOCKED_HUMAN)
+
+    def http_runner(channel: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        if channel == "springer":
+            return SpringerDirectChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                base_url=args.springer_base_url,
+            ).run(items)
+        if channel == "cn_oa":
+            return ChineseOAPortalChannel(workspace=ws, state=state, emitter=emitter).run(items)
+        if channel == "openalex_oa":
+            return OpenAlexOAChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                api_base=args.openalex_api_base,
+            ).run(items)
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    def browser_runner(channel: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        client = _ensure_browser()
+        if client is None:
+            _write_blocked_cdp(ws, f"chrome_cdp_unreachable_for_{channel}")
+            state.set_channel_blocked_human(channel, "chrome_cdp_unreachable")
+            return {"downloaded": 0, "stop_kind": "blocked_human", "reason": "chrome_cdp_unreachable"}
+
+        if channel == "elsevier":
+            return run_elsevier_batch(client, items, pii_map, ws, state, emitter)
+        if channel == "tf":
+            return run_tf_batch(client, items, ws, state, emitter)
+        if channel == "wiley":
+            return run_wiley_batch(client, items, ws, state, emitter)
+        if channel == "ieee":
+            return run_ieee_batch(client, items, ieee_map, ws, state, emitter)
+        if channel == "sage":
+            return run_sage_batch(client, items, ws, state, emitter)
+        if channel == "informs":
+            return run_informs_probe_or_batch(
+                client, items, ws, state, emitter, enable_oa_fallback=not args.skip_oa
+            )
+        if channel == "cnki":
+            return run_cnki_batch(client, items, ws, state, emitter)
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    exit_code = EXIT_OK
+    try:
+        scheduler = DualTrackScheduler(
+            workspace=ws,
+            papers=papers,
+            state=state,
+            emitter=emitter,
+            http_runner=http_runner,
+            browser_runner=browser_runner,
+            allowed_channels=allowed_channels,
+            no_wait=args.no_wait,
+            interactive=args.interactive,
+        )
+        exit_code = scheduler.run()
+    finally:
+        if browser_client is not None:
+            browser_client.close()
+        # Always generate up-to-date summary reports on exit
+        try:
+            rep_ns = argparse.Namespace(
+                papers=str(manifest_path),
+                workspace=str(ws),
+                report_dir=str(ws / "download_reports"),
+            )
+            campus_dl.cmd_report(rep_ns)
+        except Exception as e:
+            print(f"WARNING: report generation skipped ({e})", file=sys.stderr)
+
+    print(f"Engine exited with code {exit_code} (status={state.get_engine_status()})")
+    if exit_code != EXIT_OK:
+        sys.exit(exit_code)
+
+
+def cmd_qa_next(args: argparse.Namespace) -> None:
+    ws = Path(args.workspace)
+    res = get_next_unreviewed_batch(ws)
+    indent = 2 if args.pretty else None
+    print(json.dumps(res, ensure_ascii=False, indent=indent))
+
+
+def cmd_qa_verdict(args: argparse.Namespace) -> None:
+    ws = Path(args.workspace)
+    passed: list[int] = []
+    failed: list[dict[str, Any]] = []
+
+    if args.verdict_file:
+        payload = json.loads(Path(args.verdict_file).read_text(encoding="utf-8"))
+        batch_id = int(payload.get("batch_id", args.batch or 0))
+        passed = [int(x) for x in payload.get("passed_indices", [])]
+        failed = list(payload.get("failed_items", []))
+    else:
+        if not args.batch:
+            raise RuntimeError("--batch is required when --verdict-file is not provided")
+        batch_id = int(args.batch)
+        if args.fail:
+            for tok in args.fail.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if ":" in tok:
+                    idx_s, reason = tok.split(":", 1)
+                else:
+                    idx_s, reason = tok, "qa_rejected"
+                failed.append({"index": int(idx_s.strip()), "reason": reason.strip()})
+
+        failed_set = {int(x["index"]) for x in failed}
+        if args.pass_all:
+            bpath = ws / ".cache" / "qa_batches" / f"batch_{batch_id:03d}.json"
+            bdata = json.loads(bpath.read_text(encoding="utf-8"))
+            passed = [int(it["index"]) for it in bdata.get("items", []) if int(it["index"]) not in failed_set]
+        elif args.passed:
+            passed = [int(x.strip()) for x in args.passed.split(",") if x.strip() and int(x.strip()) not in failed_set]
+
+    res = apply_qa_verdict(workspace=ws, batch_id=batch_id, passed_indices=passed, failed_items=failed)
+    print(json.dumps(res, ensure_ascii=False))
+
+
+def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
+    """Attach v2.0 subcommands cleanly to campus_dl.py's argument parser."""
+    p_prep = sub.add_parser(
+        "prepare-manifest",
+        help="Normalize AI-exported JSON or DOCX/CSV/XLSX/TXT into canonical manifest.json (+ local library reuse)",
+    )
+    p_prep.add_argument("--input", required=True, help="Input .json/.docx/.csv/.xlsx/.txt file")
+    p_prep.add_argument("--workspace", required=True, help="Target download root directory")
+    p_prep.add_argument("--output", default="", help="Output manifest.json path (default: <workspace>/.cache/manifest.json)")
+    p_prep.add_argument(
+        "--local-library",
+        action="append",
+        default=[],
+        help="Optional existing PDF library directory to scan & reuse verified PDFs before downloading (repeatable)",
+    )
+
+    p_eng = sub.add_parser(
+        "engine",
+        help="Run v2.0 dual-track Python download engine (HTTP parallel + Playwright CDP Chrome + streaming 10-paper QA)",
+    )
+    p_eng.add_argument("--manifest", required=True, help="Path to manifest.json (or .docx/.csv/.xlsx/.txt)")
+    p_eng.add_argument("--workspace", required=True, help="Target download root directory")
+    p_eng.add_argument(
+        "--local-library",
+        action="append",
+        default=[],
+        help="Optional local library directory to reuse verified PDFs (repeatable)",
+    )
+    p_eng.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_QA_BATCH_SIZE,
+        help=f"Emit a streaming QA batch packet every N landed PDFs (default: {DEFAULT_QA_BATCH_SIZE})",
+    )
+    p_eng.add_argument("--cdp-url", default="", help="Explicit Chrome CDP URL (default: auto-discover 9222 / DevToolsActivePort)")
+    p_eng.add_argument("--publishers", default="", help="Optional comma-separated publisher filter (e.g. springer,elsevier,cnki)")
+    p_eng.add_argument("--no-wait", action="store_true", help="Exit 43 instead of sleeping when all channels are cooling")
+    p_eng.add_argument("--interactive", action="store_true", help="Wait for Enter in terminal on CAPTCHA instead of exiting 42")
+    p_eng.add_argument("--skip-oa", action="store_true", help="Skip OpenAlex OA fallback for unsubscribed publishers")
+    p_eng.add_argument("--skip-resolve", action="store_true", help="Skip Crossref PII / IEEE arnumber pre-resolution")
+    p_eng.add_argument("--clear-qa-stop", action="store_true", help="Clear existing .cache/qa_stop_signal.json before running")
+    p_eng.add_argument("--springer-base-url", default="https://link.springer.com", help="Springer base URL override")
+    p_eng.add_argument("--openalex-api-base", default="https://api.openalex.org", help="OpenAlex API base URL override")
+
+    p_qn = sub.add_parser("qa-next", help="Read the next unreviewed streaming QA batch JSON")
+    p_qn.add_argument("--workspace", required=True, help="Target download root directory")
+    p_qn.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
+    p_qv = sub.add_parser("qa-verdict", help="Apply QA verdict for a batch, quarantine failed PDFs, and trigger early-stop")
+    p_qv.add_argument("--workspace", required=True, help="Target download root directory")
+    p_qv.add_argument("--batch", type=int, default=0, help="Batch ID (e.g. 1)")
+    p_qv.add_argument("--verdict-file", default="", help="Optional JSON file with batch_id, passed_indices, failed_items")
+    p_qv.add_argument("--pass-all", action="store_true", help="Mark all non-failed items in the batch as passed")
+    p_qv.add_argument("--passed", default="", help="Comma-separated passed paper indices")
+    p_qv.add_argument("--fail", default="", help="Comma-separated failed items as index:reason (e.g. 2:wrong_title,5:duplicate)")
+
+    return {
+        "prepare-manifest": cmd_prepare_manifest,
+        "engine": cmd_engine,
+        "qa-next": cmd_qa_next,
+        "qa-verdict": cmd_qa_verdict,
+    }
