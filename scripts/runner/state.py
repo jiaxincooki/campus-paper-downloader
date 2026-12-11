@@ -350,6 +350,23 @@ class RunState:
             }
             self.save()
 
+    def clear_blocked_human_channels(self) -> list[str]:
+        """Reset any stale blocked_human channels back to ready on fresh engine restart."""
+        cleared: list[str] = []
+        with self._lock:
+            for name, info in list(self._data.get("channels", {}).items()):
+                if isinstance(info, dict) and info.get("status") == "blocked_human":
+                    self._data["channels"][name] = {
+                        "status": "ready",
+                        "cooling_until_epoch": 0.0,
+                        "last_reason": "",
+                        "updated_epoch": self._tick(),
+                    }
+                    cleared.append(name)
+            if cleared:
+                self.save()
+        return cleared
+
     def channel_is_ready(self, channel: str, now: float | None = None) -> bool:
         with self._lock:
             ch = self._data["channels"].get(channel)

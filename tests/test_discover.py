@@ -170,3 +170,25 @@ def test_discover_subcommand_is_registered_in_cli():
     assert "--queries" in r.stdout
     assert "--snowball-dois" in r.stdout
     assert "--preset" in r.stdout
+
+
+def test_crossref_item_strips_mathml_tags_from_title():
+    from runner.discover import _crossref_item_to_record
+
+    rec = _crossref_item_to_record(
+        {
+            "DOI": "10.1016/j.dam.2017.05.015",
+            "title": [
+                'An upper bound of <mml:math xmlns:mml="http://www.w3.org/1998/Math/MathML"><mml:mi>Δ</mml:mi></mml:math> for skiving stock'
+            ],
+            "ISSN": ["0166-218X"],
+            "issued": {"date-parts": [[2017]]},
+            "author": [{"given": "John", "family": "Martinovic"}],
+            "container-title": ["Discrete Applied Mathematics"],
+        },
+        {"0166-218X": "DAM"},
+    )
+    assert rec is not None
+    assert "<mml:" not in rec["title"]
+    assert rec["title"] == "An upper bound of Δ for skiving stock"
+

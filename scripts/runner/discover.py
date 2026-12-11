@@ -155,9 +155,10 @@ def _crossref_item_to_record(
         j_parts.append(f"pp. {page}")
 
     url = f"https://doi.org/{doi}"
+    clean_title = clean_jats_abstract(title)
     return {
         "doi": doi,
-        "title": re.sub(r"\s+", " ", html.unescape(title)).strip(),
+        "title": clean_title,
         "authors": authors,
         "year": year,
         "journal": matched_abbr,
@@ -166,7 +167,7 @@ def _crossref_item_to_record(
         "url": url,
         "cited_by_count": int(item.get("is-referenced-by-count") or 0),
         "abstract": clean_jats_abstract(item.get("abstract")),
-        "publisher": classify_publisher(doi=doi, url=url, title=title, journal_info=matched_abbr),
+        "publisher": classify_publisher(doi=doi, url=url, title=clean_title, journal_info=matched_abbr),
         "discovery_sources": [source_tag],
     }
 

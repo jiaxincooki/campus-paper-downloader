@@ -214,6 +214,14 @@ def cmd_engine(args: argparse.Namespace) -> None:
     campus_dl.write_json(papers, manifest_path)
 
     state = RunState.load_or_init(ws, papers)
+    # Reset stale blocked_human channels from a prior exited run so re-running `engine` retries them cleanly
+    state.clear_blocked_human_channels()
+    blocked_file = ws / ".cache" / "blocked.json"
+    if blocked_file.exists():
+        try:
+            blocked_file.unlink()
+        except Exception:
+            pass
     state.reconcile_disk(ws, papers)
     emitter = BatchEmitter(workspace=ws, state=state, batch_size=args.batch_size)
     # Recover any orphan PDFs on disk whose qa_status is still 'pending' and not yet in any QA batch
