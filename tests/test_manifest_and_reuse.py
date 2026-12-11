@@ -183,3 +183,14 @@ def test_classify_publisher_prioritizes_cnki_url_and_avoids_iem_substring_collis
     ) == "cn_oa"
 
 
+def test_classify_publisher_routes_wiley_blackwell_and_legacy_jors():
+    # Wiley-Blackwell 10.1111/* (ITOR, etc.) -> wiley, while POM stays sage
+    assert classify_publisher(doi="10.1111/itor.13318", journal_info="ITOR, 2023") == "wiley"
+    assert classify_publisher(doi="10.1111/j.1937-5956.2012.01390.x", journal_info="POM") == "sage"
+    assert classify_publisher(doi="10.1111/poms.12345", journal_info="POM, 2018") == "sage"
+    # Legacy Palgrave/JORS DOIs now hosted on Taylor & Francis
+    assert classify_publisher(doi="10.1057/s41274-016-0098-y", journal_info="JORS, 2017") == "tf"
+    assert classify_publisher(doi="10.1057/jors.2013.25", journal_info="JORS, 2014") == "tf"
+
+
+

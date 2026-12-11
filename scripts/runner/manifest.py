@@ -74,20 +74,29 @@ def classify_publisher(
 
     if d.startswith("10.1016/") or "sciencedirect.com" in u:
         return "elsevier"
-    if d.startswith("10.1080/") or "tandfonline.com" in u:
+    if (
+        d.startswith("10.1080/")
+        or d.startswith("10.1057/s41274")
+        or d.startswith("10.1057/jors")
+        or "tandfonline.com" in u
+    ):
         return "tf"
     if d.startswith("10.1007/") or "link.springer.com" in u:
         return "springer"
-    if d.startswith("10.1111/j.1937-5956") or d.startswith("10.1177/") or "cnpereading.com" in u or "sagepub.com" in u:
+    if (
+        d.startswith("10.1111/j.1937-5956")
+        or ("pom" in j and d.startswith("10.1111/"))
+        or d.startswith("10.1177/")
+        or "cnpereading.com" in u
+        or "sagepub.com" in u
+    ):
         return "sage"
-    if d.startswith("10.1002/") or "onlinelibrary.wiley.com" in u:
+    if d.startswith("10.1002/") or d.startswith("10.1111/") or "onlinelibrary.wiley.com" in u:
         return "wiley"
     if d.startswith("10.1109/") or "ieeexplore.ieee.org" in u:
         return "ieee"
     if d.startswith("10.1287/") or "pubsonline.informs.org" in u:
         return "informs"
-    if "pom" in j and d.startswith("10.1111/"):
-        return "sage"
 
     if _has_cjk(title) or _has_cjk(journal_info, min_chars=2):
         return "cnki"

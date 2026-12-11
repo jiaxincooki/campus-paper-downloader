@@ -492,6 +492,10 @@ def discover_papers(
 
     # 2. Crossref ISSN concurrent scan (free, zero CAPTCHA, direct campus IP)
     if queries and issn_map:
+        print(
+            f"  [discover] Scanning {len(issn_map)} top journals x {len(queries)} queries via Crossref ({year_from}-{year_to})...",
+            flush=True,
+        )
         with ThreadPoolExecutor(max_workers=4) as tpool:
             futs = [
                 tpool.submit(
@@ -513,9 +517,11 @@ def discover_papers(
             for fut in as_completed(futs):
                 for rec in fut.result():
                     _merge(rec)
+        print(f"  [discover] Crossref scan complete: {len(pool)} unique papers so far.", flush=True)
 
     # 3. Citation snowballing from seed DOIs (catches hidden top-journal papers without exact title keywords)
     if snowball_dois:
+        print(f"  [discover] Citation snowballing from {len(snowball_dois)} seed DOIs...", flush=True)
         for rec in _fetch_snowball_candidates(
             opener=opener,
             seed_dois=snowball_dois,
@@ -529,6 +535,7 @@ def discover_papers(
             pause_seconds=pause_seconds,
         ):
             _merge(rec)
+        print(f"  [discover] After snowballing: {len(pool)} unique papers.", flush=True)
 
     candidates = sorted(
         pool.values(),
