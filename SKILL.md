@@ -1,19 +1,17 @@
 ---
 name: campus-paper-downloader
 description: >-
-  v3.0 end-to-end compliant academic literature discovery & batch-downloading skill
-  for university campus networks: supports BOTH topic-only mode (`campus_dl.py discover`
-  across 33+ top OR/IE journal ISSNs + citation snowballing + `.bib` dedup + parallel
-  `flash` semantic screening) AND any input document (.docx/.csv/.xlsx/.pdf/text),
-  driving a deterministic dual-track Python engine (`campus_dl.py engine`: Playwright
-  CDP direct to everyday Chrome 9222 with zero-duplicate `expect_page` tabs, 3 MiB
-  chunked WebSocket transfer, Hungarian optimal bipartite matching for Elsevier
-  25-PII ZIPs, Cloudflare Turnstile auto-detach + clean HTML challenge pages,
-  transient `http_0` retry, single-paper 403 OA rerouting, running in parallel with
-  pure-HTTP Springer / Chinese OA / 4-source legal OA waterfall [OpenAlex ->
-  Optimization-Online -> HAL -> arXiv]) paired with a persistent `flash` 10-paper
-  streaming QA auditor (`qa-next` / `qa-verdict` + Page-1 PNG visual check + SHA-256
-  dedup + early-stop quarantine). 100% backward-compatible with v1.6 `serve` mode.
+  v3.1 compliant campus-network academic literature discovery & batch-downloading skill
+  (Triggers: 下载论文, 批量下载, 下文献, 检索并下载, 找顶刊文献, 补文献, 校园网下载,
+  知网下载, CNKI下载, 文献清单下载, Elsevier/Springer/Wiley/T&F/IEEE批量下载,
+  download papers, batch download PDFs, discover and download top-journal literature).
+  Supports BOTH topic-only mode (`campus_dl.py discover` across 33+ top OR/IE journal ISSNs
+  + citation snowballing + `.bib` dedup + parallel `flash` semantic screening) AND any input
+  document (.docx/.csv/.xlsx/.pdf/text), plus 10-second pre-flight `warmup`, optional official
+  Elsevier/Wiley TDM pure-HTTP channels, Playwright CDP dual-track `engine` (zero-duplicate
+  `expect_page` tabs, 3 MiB chunked transfer, Hungarian optimal ZIP matching, Cloudflare
+  Turnstile auto-detach, 4-source legal OA waterfall), and persistent `flash` 10-paper
+  streaming QA (`qa-next` / `qa-verdict`). 100% backward-compatible with v1.6 `serve` mode.
 ---
 
 # Campus Paper Downloader (v3.1 Discovery + 10s Warmup + TDM + Dual-Track Engine + Streaming QA)
