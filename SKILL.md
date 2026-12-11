@@ -16,14 +16,14 @@ description: >-
   dedup + early-stop quarantine). 100% backward-compatible with v1.6 `serve` mode.
 ---
 
-# Campus Paper Downloader (v3.0 Discovery + Dual-Track Engine + Streaming 10-Paper QA)
+# Campus Paper Downloader (v3.1 Discovery + 10s Warmup + TDM + Dual-Track Engine + Streaming QA)
 
 Streamlined, compliant workflow for discovering and batch-downloading authentic
 publisher PDFs on a university campus network without disturbing the user's normal
 browsing, while strictly verifying every downloaded file across pages 1–3 via a
 streaming 10-paper QA pipeline.
 
-## Primary Workflow (v3.0 — Fastest & Default)
+## Primary Workflow (v3.1 — Fastest, Unattended & Default)
 
 Use this **hybrid pipeline** by default whenever the user drops any task
 document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists),
@@ -59,7 +59,16 @@ or asks to discover & download top-journal literature for a research topic witho
        --workspace "<WORKSPACE>" `
        [--local-library "<EXISTING_LAB_LIBRARY_DIR>"]
      ```
-2. **Stage 2 — Launch Dual-Track Python Engine + Persistent `flash` 10-Paper QA Subagent in Parallel**
+2. **Stage 1.5 (Recommended for Unattended Runs) — 10-Second Pre-Flight Warmup (`campus_dl.py warmup`)**
+   - Before attaching Playwright CDP, run `warmup --open` so Chrome opens **all** needed browser-cookie sites (1 clean HTML article URL per needed publisher—automatically skipping pure-HTTP Springer/CN_OA/INFORMS and skipping Elsevier/Wiley if official TDM API tokens are configured via `configure-tdm`):
+     ```powershell
+     uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" warmup `
+       --manifest "<WORKSPACE>/.cache/manifest.json" `
+       --workspace "<WORKSPACE>" `
+       --open
+     ```
+   - Because **zero Playwright CDP is attached** during `warmup`, Cloudflare Turnstile on T&F / Wiley passes in 1–2 seconds without spinning! Ask the user to spend **10 seconds upfront** clicking through the 1–3 opened tabs (ScienceDirect `View PDF`, T&F/Wiley Turnstile), then run Stage 2 completely unattended!
+3. **Stage 2 — Launch Dual-Track Python Engine + Persistent `flash` 10-Paper QA Subagent in Parallel**
    - **Single-Connection Everyday Chrome Rule (CRITICAL — uses standard everyday Chrome port 9222, prevents repeated remote-debugging popups)**:
      - **Always connect to the user's everyday desktop Chrome** (`--remote-debugging-port=9222` or Chrome 136+ `chrome://inspect/#remote-debugging` -> `DevToolsActivePort`). Do NOT launch a hidden second Chrome from an agent shell (on Windows, agent-spawned Chrome runs on an invisible WindowStation).
      - **DO NOT call `chrome-devtools` MCP tools** (like `list_pages` / `new_page`) when running `campus_dl.py engine` — mixing MCP and `engine` opens two separate WebSocket clients and causes extra Chrome 136+ approval prompts!
@@ -474,6 +483,15 @@ See `scripts/campus_dl.py --help` or `<subcommand> --help`. Every subcommand
 writes JSON/CSV/DOCX output to files and prints only concise progress lines to
 stdout:
 
+- `warmup`: **v3.1 10-second pre-flight browser warmup** — inspects pending papers + configured
+  TDM tokens, skips pure-HTTP/TDM sites, and with `--open` launches 1 clean HTML article page
+  per needed browser publisher in normal Chrome (NO Playwright CDP attached so Turnstile passes
+  immediately) so the user finishes all clicks upfront in 10 seconds and leaves the engine unattended.
+- `configure-tdm`: **v3.1 optional official TDM API credential helper** — saves/masks free
+  official `X-ELS-APIKey` (`dev.elsevier.com`) and `Wiley-TDM-Client-Token` (`onlinelibrary.wiley.com`)
+  outside any Git repo (`~/.campus_paper_downloader/credentials.json`); when configured, `engine`
+  runs Elsevier/Wiley on pure HTTP with automatic circuit-breaker fallback to browser channels on
+  401/403/429 or Elsevier 1-page preview stubs.
 - `discover`: **v2.3 generic top-journal literature discovery** — scans top-journal ISSN
   whitelists (`--preset or-ie` / `scheduling` / custom `--issns`) via Crossref + optional
   OpenAlex (gracefully skips on 429) + OpenCitations/Semantic Scholar citation snowballing

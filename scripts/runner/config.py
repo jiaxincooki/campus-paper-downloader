@@ -194,7 +194,7 @@ CHINESE_OA_PORTALS: tuple[ChinesePortalSpec, ...] = (
     ),
 )
 
-HTTP_TRACK_PUBLISHERS = frozenset({"springer", "cn_oa", "openalex_oa"})
+HTTP_TRACK_PUBLISHERS = frozenset({"springer", "cn_oa", "openalex_oa", "elsevier_tdm", "wiley_tdm"})
 # Start cooldown-constrained (IEEE 18m, Elsevier 18m) & fast-probe (INFORMS -> OpenAlex) channels FIRST
 # so cooldown timers and OpenAlex background threads overlap with T&F / Wiley / SAGE / CNKI for free.
 BROWSER_TRACK_ORDER = ("ieee", "informs", "elsevier", "tf", "wiley", "sage", "cnki")

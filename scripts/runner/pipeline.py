@@ -34,8 +34,16 @@ from .config import (
     EXIT_OK,
     EXIT_QA_EARLY_STOP,
 )
+from .credentials import load_tdm_credentials, save_tdm_credentials, tdm_status_summary
 from .discover import JOURNAL_PRESETS, discover_papers
-from .http_channels import ChineseOAPortalChannel, OpenAlexOAChannel, SpringerDirectChannel
+from .http_channels import (
+    ChineseOAPortalChannel,
+    ElsevierTDMChannel,
+    OpenAlexOAChannel,
+    SpringerDirectChannel,
+    WileyTDMChannel,
+)
+from .warmup import build_warmup_plan, format_warmup_checklist, open_warmup_urls_in_chrome
 from .manifest import normalize_manifest, reuse_from_local_libraries
 from .qa_batch import (
     BatchEmitter,
@@ -251,13 +259,26 @@ def cmd_engine(args: argparse.Namespace) -> None:
     if args.publishers:
         allowed_channels = {x.strip().lower() for x in args.publishers.split(",") if x.strip()}
 
+    # Auto-promote Elsevier / Wiley pending items to official pure-HTTP TDM channels if user configured free API tokens
+    tdm_creds = {} if getattr(args, "no_tdm", False) else load_tdm_credentials()
+    if tdm_creds.get("elsevier_api_key") and (not allowed_channels or "elsevier" in allowed_channels or "elsevier_tdm" in allowed_channels):
+        for p in state.pending_by_channel(papers).get("elsevier", []):
+            state.reroute_paper(p["index"], "elsevier_tdm", reason="elsevier_tdm_token_active")
+        if allowed_channels and "elsevier" in allowed_channels:
+            allowed_channels.add("elsevier_tdm")
+    if tdm_creds.get("wiley_tdm_token") and (not allowed_channels or "wiley" in allowed_channels or "wiley_tdm" in allowed_channels):
+        for p in state.pending_by_channel(papers).get("wiley", []):
+            state.reroute_paper(p["index"], "wiley_tdm", reason="wiley_tdm_token_active")
+        if allowed_channels and "wiley" in allowed_channels:
+            allowed_channels.add("wiley_tdm")
+
     pending = state.pending_by_channel(papers)
     if allowed_channels:
         pending = {k: v for k, v in pending.items() if k in allowed_channels}
 
     pii_map: dict[str, str] = {}
     ieee_map: dict[str, str] = {}
-    if pending.get("elsevier"):
+    if pending.get("elsevier") or pending.get("elsevier_tdm"):
         pii_map = _ensure_elsevier_piis(
             papers, manifest_path, ws / ".cache" / "elsevier_piis.json", skip_resolve=args.skip_resolve
         )
@@ -321,6 +342,23 @@ def cmd_engine(args: argparse.Namespace) -> None:
                 state=state,
                 emitter=emitter,
                 api_base=args.openalex_api_base,
+                stop_event=stop_event,
+            ).run(items)
+        if channel == "wiley_tdm":
+            return WileyTDMChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                token=tdm_creds.get("wiley_tdm_token", ""),
+                stop_event=stop_event,
+            ).run(items)
+        if channel == "elsevier_tdm":
+            return ElsevierTDMChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                api_key=tdm_creds.get("elsevier_api_key", ""),
+                insttoken=tdm_creds.get("elsevier_insttoken", ""),
                 stop_event=stop_event,
             ).run(items)
         return {"downloaded": 0, "stop_kind": "done"}
@@ -498,6 +536,75 @@ def cmd_discover(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_warmup(args: argparse.Namespace) -> None:
+    ws = Path(args.workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    manifest_in = Path(args.manifest)
+    manifest_path = ws / ".cache" / "manifest.json"
+
+    if manifest_in.suffix.lower() == ".json":
+        raw = json.loads(manifest_in.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, list) and raw and all("publisher" in x and "index" in x for x in raw[:3]):
+            papers = raw
+        else:
+            papers = normalize_manifest(raw, workspace=ws)
+    else:
+        papers = normalize_manifest(campus_dl.parse_any_input(manifest_in), workspace=ws)
+
+    # Filter to still-pending papers if run_state.json exists
+    pending_indices: set[int] | None = None
+    state_path = ws / ".cache" / "run_state.json"
+    if state_path.exists():
+        st = RunState.load_or_init(ws, papers)
+        st.reconcile_disk(ws, papers)
+        pending_indices = {
+            int(p["index"])
+            for items in st.pending_by_channel(papers).values()
+            for p in items
+        }
+
+    pii_map: dict[str, str] = {}
+    pii_cache = ws / ".cache" / "elsevier_piis.json"
+    if pii_cache.exists():
+        try:
+            pii_map = json.loads(pii_cache.read_text(encoding="utf-8"))
+        except Exception:
+            pii_map = {}
+
+    tdm_creds = {} if args.ignore_tdm else load_tdm_credentials()
+    plan = build_warmup_plan(
+        papers,
+        pii_map=pii_map,
+        tdm_creds=tdm_creds,
+        pending_only_indices=pending_indices,
+    )
+    opened = False
+    if args.open and plan["targets"]:
+        opened = open_warmup_urls_in_chrome([t["url"] for t in plan["targets"]])
+    plan["opened_in_browser"] = opened
+
+    if args.json:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+    else:
+        print(format_warmup_checklist(plan))
+        if args.open and plan["targets"]:
+            print(f"\nOpened {len(plan['targets'])} clean warmup tab(s) in Chrome (NO Playwright attached).")
+
+
+def cmd_configure_tdm(args: argparse.Namespace) -> None:
+    cred_path = Path(args.credentials_file) if args.credentials_file else None
+    if args.elsevier_key is not None or args.elsevier_insttoken is not None or args.wiley_token is not None:
+        saved = save_tdm_credentials(
+            elsevier_api_key=args.elsevier_key,
+            elsevier_insttoken=args.elsevier_insttoken,
+            wiley_tdm_token=args.wiley_token,
+            cred_path=cred_path,
+        )
+        print(f"Saved TDM credentials outside workspace -> {saved}")
+    summary = tdm_status_summary(cred_path=cred_path)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
 def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     """Attach v2.0 subcommands cleanly to campus_dl.py's argument parser."""
     p_prep = sub.add_parser(
@@ -542,6 +649,7 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
         help="Keep Chrome CDP connection alive on human verification (resume via `campus_dl.py resume`, avoiding extra Chrome 136+ popups)",
     )
     p_eng.add_argument("--skip-oa", action="store_true", help="Skip OpenAlex OA fallback for unsubscribed publishers")
+    p_eng.add_argument("--no-tdm", action="store_true", help="Disable official Elsevier/Wiley TDM pure-HTTP channels even if tokens are configured")
     p_eng.add_argument("--skip-resolve", action="store_true", help="Skip Crossref PII / IEEE arnumber pre-resolution")
     p_eng.add_argument("--clear-qa-stop", action="store_true", help="Clear existing .cache/qa_stop_signal.json before running")
     p_eng.add_argument("--springer-base-url", default="https://link.springer.com", help="Springer base URL override")
@@ -599,6 +707,26 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     p_disc.add_argument("--skip-s2-enrich", action="store_true", help="Skip Semantic Scholar batch abstract enrichment")
     p_disc.add_argument("--mailto", default="campus-paper-downloader@example.org", help="Polite pool contact email")
 
+    p_warm = sub.add_parser(
+        "warmup",
+        help="10-second pre-flight browser warmup: open all needed publisher pages upfront (no Playwright attached)",
+    )
+    p_warm.add_argument("--manifest", required=True, help="Path to manifest.json (or .docx/.csv/.xlsx/.txt)")
+    p_warm.add_argument("--workspace", required=True, help="Target download root directory")
+    p_warm.add_argument("--open", action="store_true", help="Open all needed warmup URLs in normal Chrome at once")
+    p_warm.add_argument("--ignore-tdm", action="store_true", help="Include Elsevier/Wiley even if TDM tokens are configured")
+    p_warm.add_argument("--json", action="store_true", help="Output structured JSON warmup plan")
+
+    p_tdm = sub.add_parser(
+        "configure-tdm",
+        help="Configure or inspect optional free official Elsevier / Wiley TDM API tokens (stored outside Git repos)",
+    )
+    p_tdm.add_argument("--elsevier-key", default=None, help="Set official Elsevier X-ELS-APIKey (dev.elsevier.com)")
+    p_tdm.add_argument("--elsevier-insttoken", default=None, help="Optional Elsevier X-ELS-Insttoken")
+    p_tdm.add_argument("--wiley-token", default=None, help="Set official Wiley-TDM-Client-Token UUID (onlinelibrary.wiley.com)")
+    p_tdm.add_argument("--credentials-file", default="", help="Optional custom credentials file path")
+    p_tdm.add_argument("--show", action="store_true", help="Print masked TDM credential readiness status")
+
     return {
         "prepare-manifest": cmd_prepare_manifest,
         "engine": cmd_engine,
@@ -607,4 +735,6 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
         "resume": cmd_resume,
         "launch-chrome": cmd_launch_chrome,
         "discover": cmd_discover,
+        "warmup": cmd_warmup,
+        "configure-tdm": cmd_configure_tdm,
     }

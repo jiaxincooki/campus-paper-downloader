@@ -1,10 +1,11 @@
-# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.0）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.1）
 
-这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
-v3.0 经 1D-CSP（137/148）与 3D-BPP（116/120，本校订阅 5 大出版商 **100% 满收、0 错篇、0 重复、0 互换**）双主题端到端实测验证，全面集成：
+这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 前置 10 秒集中热身 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
+v3.1 在 v3.0（1D-CSP 137/148 与 3D-BPP 116/120，本校订阅 5 大出版商 **100% 满收、0 错篇、0 重复、0 互换**）基础上，进一步打通**“尽量无人值守、减少中途打断”**：
+- **前置 10 秒集中热身（`campus_dl.py warmup --open`）**：在连接 Playwright 之前，自动扫描清单里真正需要浏览器 Cookie 的站点（自动跳过 Springer/开放稿及已配 TDM 通道），用正常 Chrome 一次性打开 1–3 个干净正文页（无 Playwright 黄条，Cloudflare 2 秒过）；开头 10 秒集中点完后即可离开电脑，后续全程无人值守；
+- **可选官方免费 TDM 纯 HTTP 通道（`campus_dl.py configure-tdm`）**：支持用户自行配置官方免费 `Elsevier X-ELS-APIKey` 与 `Wiley-TDM-Client-Token`（保存在用户目录 `~/.campus_paper_downloader/credentials.json`，绝不入 Git），配置后纯 HTTP 直拉免开浏览器；若遇 401/403/429 或 Elsevier 1 页预览残件，自动熔断无缝回退到浏览器通道，零丢篇；
 - **无清单顶刊召回（`campus_dl.py discover`）**：33 本运筹与工业工程顶刊 ISSN 白名单 Crossref 并发扫描 + 经典基石论文正向施引滚雪球 + `.bib` 自动去重 + MathML 标题清洗 + 并行 `flash` 语义精筛；
-- **固定 Python 双轨高速引擎（Playwright CDP 直连日常 Chrome）**：原生 `expect_page` 单后台标签零重复、3 MiB WebSocket 分片（零 LNA 弹窗、零 MCP 8MB 断连）、**Elsevier 多篇 ZIP 匈牙利算法全局最优匹配**（杜绝同作者高相似论文互换）、**Cloudflare Turnstile 自动断开 CDP + 干净正文页引导**（杜绝 Turnstile 无限转圈）、单篇 403 自动转开放稿与 `http_0` 瞬断退避重试；
-- **四路合法开放稿瀑布补全**：对本校未直订出版商（如 INFORMS）自动按 `OpenAlex → Optimization-Online → HAL → arXiv` 依次查找并严格校验合法作者公开稿；
+- **固定 Python 双轨高速引擎**：原生 `expect_page` 单后台标签零重复、3 MiB WebSocket 分片（零 LNA 弹窗、零 MCP 8MB 断连）、**Elsevier 多篇 ZIP 匈牙利算法全局最优匹配**、**Cloudflare Turnstile 自动断开 CDP + 干净正文页引导**、单篇 403 自动转开放稿与 `http_0` 退避重试、四路合法 OA 瀑布（`OpenAlex → Optimization-Online → HAL → arXiv`）；
 - **每 10 篇 `flash` 子智能体流式质检**：落盘即验前三页标题/作者/页数 + SHA-256 查重 + PyMuPDF 扫描版首页缩略图视觉复核 + 异常自动隔离早停。
 
 同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均严格走高校校园网合法权限与官方开放接口，绝不触碰影子图书馆、绝不绕过验证码。
@@ -54,6 +55,16 @@ uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
   --snowball-dois "10.1016/j.ejor.2016.04.030,10.1016/j.cor.2015.11.009" `
   --exclude-bib "D:\Dev\Workspace\毕设bpc\thesis\references\reference.bib" `
   --output-dir ".\.cache\discover"
+
+# 1.5 推荐（开头 10 秒集中热身，后面全程脱手）：在连接 Playwright 前一次性打开需要的站点干净正文页
+uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
+  python "D:\Dev\Workspace\campus-paper-downloader\scripts\campus_dl.py" warmup `
+  --manifest ".\论文清单.docx" `
+  --workspace "." `
+  --open
+
+# 可选：配置官方免费 Wiley / Elsevier TDM API Token 后，这两家可纯 HTTP 免浏览器直下（凭据存在用户目录不入 Git）
+# uv run --project "D:\Dev\Workspace\campus-paper-downloader" python ".../campus_dl.py" configure-tdm --wiley-token "<UUID>" --elsevier-key "<KEY>"
 
 # 2. 在任务文件夹执行一条命令从头跑到尾（--interactive 遇验证码会直接跳转验证页并切前台，点完回车自动复位继续）：
 uv run --project "D:\Dev\Workspace\campus-paper-downloader" `

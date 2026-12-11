@@ -1,7 +1,7 @@
 [project]
 name = "campus-paper-downloader"
-version = "3.0.0"
-description = "v3.0 compliant campus-network top-journal discovery, dual-track PDF download engine (Hungarian ZIP matching, Turnstile auto-detach, multi-repo OA waterfall), and streaming 10-paper QA"
+version = "3.1.0"
+description = "v3.1 compliant campus-network top-journal discovery, 10-second pre-flight warmup, optional official Elsevier/Wiley TDM pure-HTTP channels, dual-track engine, and streaming 10-paper QA"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

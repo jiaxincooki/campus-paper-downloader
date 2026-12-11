@@ -728,3 +728,220 @@ class OpenAlexOAChannel:
                     time.sleep(self.pause_seconds)
 
         return {"downloaded": downloaded, "unavailable": unavailable, "stop_kind": "done"}
+
+
+class WileyTDMChannel:
+    """Official Wiley TDM API v1 pure-HTTP PDF channel (zero Chrome, zero Cloudflare Turnstile)."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        token: str,
+        api_base: str = "https://api.wiley.com",
+        pause_seconds: float = 0.5,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.token = (token or "").strip()
+        self.api_base = api_base.rstrip("/")
+        self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        downloaded = 0
+        rerouted = 0
+        if not self.token:
+            for p in papers:
+                self.state.reroute_paper(p["index"], "wiley", reason="wiley_tdm_no_token")
+                rerouted += 1
+            return {"downloaded": 0, "rerouted_to_browser": rerouted, "stop_kind": "done"}
+
+        headers = {
+            "Wiley-TDM-Client-Token": self.token,
+            "Accept": "application/pdf",
+            "User-Agent": "campus-paper-downloader/3.1 (academic-tdm)",
+        }
+        circuit_open = False
+        circuit_reason = ""
+        consecutive_failures = 0
+
+        for idx_i, paper in enumerate(papers):
+            if self._should_stop():
+                break
+            if circuit_open:
+                self.state.reroute_paper(paper["index"], "wiley", reason=circuit_reason)
+                rerouted += 1
+                continue
+            doi = (paper.get("doi") or "").strip()
+            if not doi:
+                self.state.reroute_paper(paper["index"], "wiley", reason="wiley_tdm_no_doi")
+                rerouted += 1
+                continue
+
+            url = f"{self.api_base}/onlinelibrary/tdm/v1/articles/{urllib.parse.quote(doi, safe='')}"
+            try:
+                st, _, data = direct_http_get(
+                    url,
+                    headers=headers,
+                    timeout=25.0,
+                    wall_clock_deadline=60.0,
+                    bypass_proxy=True,
+                    allow_curl_fallback=False,
+                    stop_event=self.stop_event,
+                )
+                if st in (401, 403, 429):
+                    self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_http_{st}")
+                    rerouted += 1
+                    consecutive_failures += 1
+                    if st in (401, 429) or consecutive_failures >= 2 or idx_i == 0:
+                        circuit_open = True
+                        circuit_reason = f"wiley_tdm_circuit_http_{st}"
+                    continue
+                if st != 200 or b"%PDF-" not in data[:1024]:
+                    self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_non_pdf_{st}")
+                    rerouted += 1
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3:
+                        circuit_open = True
+                        circuit_reason = f"wiley_tdm_circuit_non_pdf_{st}"
+                    continue
+                ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper, min_pages=2)
+                if not ok:
+                    self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_verify:{msg}")
+                    rerouted += 1
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
+                sha = hashlib.sha256(data).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                self.state.mark_downloaded(paper["index"], "wiley_tdm", rel, sha, pages, f"wiley_tdm:{msg}")
+                self.emitter.record_landed(paper, saved, data, pages, True, f"wiley_tdm:{msg}")
+                downloaded += 1
+                consecutive_failures = 0
+            except InterruptedError:
+                break
+            except Exception as e:
+                self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_err:{type(e).__name__}")
+                rerouted += 1
+            finally:
+                if self.pause_seconds > 0 and not self._should_stop():
+                    time.sleep(self.pause_seconds)
+
+        return {"downloaded": downloaded, "rerouted_to_browser": rerouted, "stop_kind": "done"}
+
+
+class ElsevierTDMChannel:
+    """Official Elsevier Full-Text PDF API pure-HTTP channel with automatic 1-page preview circuit breaker."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        api_key: str,
+        insttoken: str = "",
+        api_base: str = "https://api.elsevier.com",
+        pause_seconds: float = 0.5,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.api_key = (api_key or "").strip()
+        self.insttoken = (insttoken or "").strip()
+        self.api_base = api_base.rstrip("/")
+        self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        downloaded = 0
+        rerouted = 0
+        if not self.api_key:
+            for p in papers:
+                self.state.reroute_paper(p["index"], "elsevier", reason="elsevier_tdm_no_key")
+                rerouted += 1
+            return {"downloaded": 0, "rerouted_to_browser": rerouted, "stop_kind": "done"}
+
+        headers = {
+            "X-ELS-APIKey": self.api_key,
+            "Accept": "application/pdf",
+            "User-Agent": "campus-paper-downloader/3.1 (academic-tdm)",
+        }
+        if self.insttoken:
+            headers["X-ELS-Insttoken"] = self.insttoken
+
+        circuit_open = False
+        circuit_reason = ""
+        consecutive_stubs = 0
+
+        for paper in papers:
+            if self._should_stop():
+                break
+            if circuit_open:
+                self.state.reroute_paper(paper["index"], "elsevier", reason=circuit_reason)
+                rerouted += 1
+                continue
+            doi = (paper.get("doi") or "").strip()
+            if not doi:
+                self.state.reroute_paper(paper["index"], "elsevier", reason="elsevier_tdm_no_doi")
+                rerouted += 1
+                continue
+
+            url = f"{self.api_base}/content/article/doi/{urllib.parse.quote(doi, safe='/')}?httpAccept=application/pdf"
+            try:
+                st, _, data = direct_http_get(
+                    url,
+                    headers=headers,
+                    timeout=25.0,
+                    wall_clock_deadline=60.0,
+                    bypass_proxy=True,
+                    allow_curl_fallback=False,
+                    stop_event=self.stop_event,
+                )
+                if st in (401, 403, 406, 429):
+                    self.state.reroute_paper(paper["index"], "elsevier", reason=f"elsevier_tdm_http_{st}")
+                    rerouted += 1
+                    circuit_open = True
+                    circuit_reason = f"elsevier_tdm_circuit_http_{st}"
+                    continue
+                if st != 200 or b"%PDF-" not in data[:1024]:
+                    self.state.reroute_paper(paper["index"], "elsevier", reason=f"elsevier_tdm_non_pdf_{st}")
+                    rerouted += 1
+                    continue
+                # Strict min_pages=2 gate catches Elsevier's 1-page preview stub when institutional PDF TDM is not enabled
+                ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper, min_pages=2)
+                if not ok:
+                    self.state.reroute_paper(paper["index"], "elsevier", reason=f"elsevier_tdm_preview:{msg}")
+                    rerouted += 1
+                    if pages <= 1 or "too_few_pages" in msg:
+                        consecutive_stubs += 1
+                        if consecutive_stubs >= 2:
+                            circuit_open = True
+                            circuit_reason = "elsevier_tdm_1page_preview_fallback_to_browser"
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
+                sha = hashlib.sha256(data).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                self.state.mark_downloaded(paper["index"], "elsevier_tdm", rel, sha, pages, f"elsevier_tdm:{msg}")
+                self.emitter.record_landed(paper, saved, data, pages, True, f"elsevier_tdm:{msg}")
+                downloaded += 1
+                consecutive_stubs = 0
+            except InterruptedError:
+                break
+            except Exception as e:
+                self.state.reroute_paper(paper["index"], "elsevier", reason=f"elsevier_tdm_err:{type(e).__name__}")
+                rerouted += 1
+            finally:
+                if self.pause_seconds > 0 and not self._should_stop():
+                    time.sleep(self.pause_seconds)
+
+        return {"downloaded": downloaded, "rerouted_to_browser": rerouted, "stop_kind": "done"}
