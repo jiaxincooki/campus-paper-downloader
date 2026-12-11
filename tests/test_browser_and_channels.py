@@ -648,4 +648,80 @@ def test_pick_best_cnki_search_result_matches_title_and_author():
     assert hit == "https://kns.cnki.net/kcms2/article/abstract?v=right"
 
 
+def test_create_background_page_uses_expect_page_and_cleans_up_orphan_target():
+    from contextlib import contextmanager
+    from runner.browser import PlaywrightCDPClient
+
+    class DummyPage:
+        def __init__(self, url: str = ""):
+            self.url = url
+            self.wait_called = 0
+            self.goto_called = 0
+
+        def wait_for_load_state(self, state: str, timeout: int = 0):
+            self.wait_called += 1
+
+        def goto(self, url: str, wait_until: str = "", timeout: int = 0):
+            self.goto_called += 1
+            self.url = url
+
+    class DummyCDP:
+        def __init__(self):
+            self.commands = []
+            self.detached = False
+
+        def send(self, method: str, params: dict):
+            self.commands.append((method, params))
+            if method == "Target.createTarget":
+                return {"targetId": "T-123"}
+            return {}
+
+        def detach(self):
+            self.detached = True
+
+    class DummyContext:
+        def __init__(self, fail_expect: bool = False):
+            self.pages = [DummyPage("https://example.com")]
+            self.cdp = DummyCDP()
+            self.new_page_calls = 0
+            self.fail_expect = fail_expect
+
+        def new_cdp_session(self, page):
+            return self.cdp
+
+        @contextmanager
+        def expect_page(self, timeout: int = 8000):
+            class Box:
+                value = DummyPage("https://ieeexplore.ieee.org/")
+
+            box = Box()
+            yield box
+            if self.fail_expect:
+                raise TimeoutError("expect_page timed out")
+
+        def new_page(self):
+            self.new_page_calls += 1
+            return DummyPage()
+
+    # Case 1: expect_page succeeds -> uses CDP background page and NEVER calls new_page()
+    client = PlaywrightCDPClient("ws://127.0.0.1:9222/fake")
+    ctx1 = DummyContext(fail_expect=False)
+    client._context = ctx1
+    p1 = client._create_background_page("https://ieeexplore.ieee.org/")
+    assert p1.url == "https://ieeexplore.ieee.org/"
+    assert p1.wait_called == 1
+    assert ctx1.new_page_calls == 0
+    assert ctx1.cdp.detached is True
+
+    # Case 2: expect_page fails -> closes orphan CDP target before falling back to new_page()
+    ctx2 = DummyContext(fail_expect=True)
+    client._context = ctx2
+    p2 = client._create_background_page("https://ieeexplore.ieee.org/")
+    assert ctx2.new_page_calls == 1
+    assert ("Target.closeTarget", {"targetId": "T-123"}) in ctx2.cdp.commands
+    assert ctx2.cdp.detached is True
+    assert p2.goto_called == 1
+
+
+
 

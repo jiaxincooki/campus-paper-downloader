@@ -491,40 +491,38 @@ class PlaywrightCDPClient:
             self._context = None
 
     def _create_background_page(self, origin_url: str) -> Any:
-        # Prefer CDP Target.createTarget(..., background=True) so user's active tab keeps focus
-        existing = set(id(p) for p in self._context.pages)
-        created_via_cdp = False
+        # Prefer CDP Target.createTarget(..., background=True) so user's active tab keeps focus.
+        # CRITICAL: Never poll `self._context.pages` with `time.sleep()` in Playwright sync_api —
+        # `time.sleep()` blocks Playwright's greenlet dispatcher so new targets are never registered
+        # until fallback `new_page()`, which used to spawn duplicate tabs for every publisher!
+        target_id = ""
+        cdp = None
         try:
             anchor = self._context.pages[0] if self._context.pages else None
             if anchor is not None:
                 cdp = self._context.new_cdp_session(anchor)
-                try:
+                with self._context.expect_page(timeout=8_000) as page_info:
                     res = cdp.send("Target.createTarget", {"url": origin_url, "background": True})
-                    created_via_cdp = bool(res and res.get("targetId"))
-                finally:
-                    cdp.detach()
-                if created_via_cdp:
-                    for _ in range(50):
-                        for p in self._context.pages:
-                            if id(p) not in existing:
-                                try:
-                                    p.wait_for_load_state("domcontentloaded", timeout=20_000)
-                                except Exception:
-                                    pass
-                                return p
-                        time.sleep(0.1)
-        except Exception:
-            created_via_cdp = False
-
-        if created_via_cdp:
-            # Target already created in Chrome — reuse newest matching page instead of opening a duplicate tab!
-            origin_host = origin_url.split("//", 1)[-1].split("/", 1)[0].lower()
-            for p in reversed(self._context.pages):
+                    target_id = str((res or {}).get("targetId") or "")
+                page = page_info.value
                 try:
-                    if not p.is_closed() and origin_host in (p.url or "").lower():
-                        return p
+                    page.wait_for_load_state("domcontentloaded", timeout=20_000)
                 except Exception:
-                    continue
+                    pass
+                return page
+        except Exception:
+            # If Chrome created a target that Playwright failed to attach, close it before fallback
+            if target_id and cdp is not None:
+                try:
+                    cdp.send("Target.closeTarget", {"targetId": target_id})
+                except Exception:
+                    pass
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
 
         page = self._context.new_page()
         page.goto(origin_url, wait_until="domcontentloaded", timeout=25_000)
