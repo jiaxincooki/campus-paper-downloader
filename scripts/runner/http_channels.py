@@ -1,0 +1,495 @@
+"""Pure HTTP download track: Springer direct, Chinese official OA portals, and OpenAlex OA fallback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import campus_dl
+from .config import CHINESE_OA_PORTALS, ChinesePortalSpec
+from .manifest import find_chinese_portal, strip_pua
+from .qa_batch import BatchEmitter, has_qa_stop_signal
+from .state import RunState
+
+SLIDER_GUARD_RE = re.compile(
+    r"(?:_guard/html\.js|easy_slider_html|geetest|nc_1_n1z|安全验证|滑动验证|人机验证|cf-turnstile)",
+    re.IGNORECASE,
+)
+META_PDF_RE = re.compile(
+    r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']|'
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
+    re.IGNORECASE,
+)
+MAGTECH_PDF_HREF_RE = re.compile(
+    r'href=["\']([^"\']*downloadArticleFile\.do[^"\']*)["\']',
+    re.IGNORECASE,
+)
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+
+def build_legacy_ssl_context() -> ssl.SSLContext:
+    """SSL context compatible with both modern HTTPS and legacy Chinese IIS/Tomcat portals."""
+    ctx = campus_dl.build_ssl_context()
+    if hasattr(ssl, "OP_LEGACY_SERVER_CONNECT"):
+        ctx.options |= ssl.OP_LEGACY_SERVER_CONNECT
+    if hasattr(ssl, "TLSVersion"):
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def is_slider_guard_html(html: str | bytes) -> bool:
+    if isinstance(html, bytes):
+        text = html[:8000].decode("utf-8", errors="ignore")
+    else:
+        text = html[:8000]
+    return bool(SLIDER_GUARD_RE.search(text))
+
+
+def extract_portal_pdf_url(article_url: str, html: str) -> str:
+    """Extract direct PDF URL from Chinese journal article HTML or URL patterns."""
+    m = META_PDF_RE.search(html or "")
+    if m:
+        raw = strip_pua(m.group(1) or m.group(2) or "")
+        if raw:
+            return urljoin(article_url, raw)
+
+    m2 = MAGTECH_PDF_HREF_RE.search(html or "")
+    if m2:
+        raw = strip_pua(m2.group(1))
+        if raw:
+            return urljoin(article_url, raw)
+
+    parsed = urlparse(article_url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+
+    if "alljournals.cn" in host and "/article/abstract/" in path:
+        return article_url.replace("/article/abstract/", "/article/pdf/", 1)
+
+    if any(d in host for d in ("iej.gdut.edu.cn", "aas.net.cn")) and "/article/doi/" in path:
+        doi_part = path.split("/article/doi/", 1)[1].strip("/")
+        if doi_part:
+            return f"{parsed.scheme}://{parsed.netloc}/cn/article/pdf/preview/{doi_part}.pdf"
+
+    return ""
+
+
+def _curl_fallback_get(url: str, headers: dict[str, str], wall_clock_deadline: float) -> tuple[int, str, bytes]:
+    curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl_exe:
+        raise RuntimeError("curl_not_available")
+    cmd = [
+        curl_exe,
+        "-sSL",
+        "--noproxy",
+        "*",
+        "--max-time",
+        str(max(5, int(wall_clock_deadline))),
+        "-w",
+        "\n__CURL_STATUS__:%{http_code}\n__CURL_CTYPE__:%{content_type}",
+    ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    proc = subprocess.run(cmd, capture_output=True, timeout=max(10, int(wall_clock_deadline) + 5))
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl_rc_{proc.returncode}")
+    raw = proc.stdout
+    marker = b"\n__CURL_STATUS__:"
+    pos = raw.rfind(marker)
+    if pos == -1:
+        return 200, "", raw
+    body = raw[:pos]
+    tail = raw[pos + len(marker) :].decode("utf-8", errors="ignore")
+    status_str = tail.split("\n", 1)[0].strip()
+    ctype = ""
+    if "__CURL_CTYPE__:" in tail:
+        ctype = tail.split("__CURL_CTYPE__:", 1)[1].strip()
+    return int(status_str) if status_str.isdigit() else 200, ctype, body
+
+
+def direct_http_get(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 20.0,
+    wall_clock_deadline: float = 120.0,
+    bypass_proxy: bool = True,
+    legacy_tls: bool = False,
+    allow_curl_fallback: bool = True,
+) -> tuple[int, str, bytes]:
+    """Perform a polite HTTP GET with real wall-clock deadline and optional Windows Schannel fallback."""
+    clean_url = strip_pua(url)
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+
+    ctx = build_legacy_ssl_context() if legacy_tls else campus_dl.build_ssl_context()
+    handlers: list[Any] = [urllib.request.HTTPSHandler(context=ctx)]
+    if bypass_proxy:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+
+    req = urllib.request.Request(clean_url, headers=hdrs)
+    deadline_at = time.monotonic() + max(5.0, wall_clock_deadline)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200) or 200
+            ctype = resp.headers.get("Content-Type", "")
+            chunks: list[bytes] = []
+            while True:
+                if time.monotonic() > deadline_at:
+                    raise TimeoutError(f"wall_clock_deadline_{int(wall_clock_deadline)}s")
+                chunk = resp.read(65_536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return int(status), ctype, b"".join(chunks)
+    except urllib.error.HTTPError as e:
+        body = e.read(8192) if hasattr(e, "read") else b""
+        return int(e.code), e.headers.get("Content-Type", "") if e.headers else "", body
+    except (ssl.SSLError, urllib.error.URLError, ConnectionResetError) as e:
+        if allow_curl_fallback and clean_url.startswith("https://"):
+            return _curl_fallback_get(clean_url, hdrs, wall_clock_deadline)
+        raise e
+
+
+def _looks_like_scanned_cjk_pdf(data: bytes, paper: dict[str, Any], verify_msg: str) -> tuple[bool, int]:
+    """Detect legitimate scanned/Founder-outline Chinese PDFs (>=3 pages, >=80KB, 0 CJK text)."""
+    if paper.get("lang") != "zh" or len(data) < 80_000 or b"%PDF-" not in data[:1024]:
+        return False, 0
+    if "cjk_no_text" not in (verify_msg or ""):
+        return False, 0
+    try:
+        import pymupdf  # type: ignore
+
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        try:
+            npages = len(doc)
+        finally:
+            doc.close()
+        return npages >= 3, npages
+    except Exception:
+        return False, 0
+
+
+class SpringerDirectChannel:
+    """Direct campus-IP HTTP downloader for Springer Nature (10.1007/*)."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        base_url: str = "https://link.springer.com",
+        workers: int = 2,
+        pause_seconds: float = 0.5,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.base_url = base_url.rstrip("/")
+        self.workers = max(1, workers)
+        self.pause_seconds = pause_seconds
+
+    def _download_one(self, paper: dict[str, Any]) -> tuple[bool, str]:
+        if has_qa_stop_signal(self.workspace):
+            return False, "qa_early_stop"
+        doi = paper.get("doi") or ""
+        if not doi:
+            self.state.mark_failed(paper["index"], "missing_doi")
+            return False, "missing_doi"
+
+        url = f"{self.base_url}/content/pdf/{doi}.pdf"
+        try:
+            status, _, data = direct_http_get(url, timeout=25.0, wall_clock_deadline=60.0, bypass_proxy=True)
+            if status != 200:
+                self.state.mark_failed(paper["index"], f"http_{status}")
+                return False, f"http_{status}"
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+            if not ok:
+                self.state.mark_failed(paper["index"], msg)
+                return False, msg
+            saved = campus_dl.save_atomic(self.workspace, paper, data)
+            sha = hashlib.sha256(data).hexdigest()
+            rel = f"{paper['folder']}/{paper['filename']}"
+            self.state.mark_downloaded(paper["index"], "springer", rel, sha, pages, msg)
+            self.emitter.record_landed(paper, saved, data, pages, True, msg)
+            return True, msg
+        except Exception as e:
+            self.state.mark_failed(paper["index"], f"err:{type(e).__name__}")
+            return False, f"err:{type(e).__name__}"
+        finally:
+            if self.pause_seconds > 0:
+                time.sleep(self.pause_seconds)
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        downloaded = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futs = [pool.submit(self._download_one, p) for p in papers]
+            for fut in as_completed(futs):
+                ok, _ = fut.result()
+                if ok:
+                    downloaded += 1
+                else:
+                    failed += 1
+        return {"downloaded": downloaded, "failed": failed, "stop_kind": "done"}
+
+
+class ChineseOAPortalChannel:
+    """Per-domain concurrent downloader for Chinese official journal OA portals with slider circuit breaker."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        pause_seconds: float = 0.6,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.pause_seconds = pause_seconds
+
+    def _group_key(self, paper: dict[str, Any]) -> tuple[str, ChinesePortalSpec | None]:
+        spec = find_chinese_portal(
+            url=paper.get("url", ""),
+            journal_info=paper.get("journal_info", ""),
+            pdf_url=paper.get("pdf_url", ""),
+        )
+        if spec is not None:
+            return spec.domain, spec
+        u = paper.get("pdf_url") or paper.get("url") or ""
+        parsed = urlparse(u)
+        if parsed.hostname:
+            # Distinguish independent path prefixes on localhost test servers cleanly
+            prefix = parsed.path.strip("/").split("/", 1)[0] if parsed.hostname in {"127.0.0.1", "localhost"} else ""
+            return f"{parsed.hostname}/{prefix}" if prefix else parsed.hostname, None
+        return "unknown_cn_oa", None
+
+    def _run_domain(self, domain_key: str, spec: ChinesePortalSpec | None, items: list[dict[str, Any]]) -> dict[str, int]:
+        downloaded = 0
+        rerouted = 0
+        deadline = spec.stream_deadline_sec if spec else 120.0
+
+        # Immediately reroute slider-guarded portals to CNKI without probing
+        if spec and spec.slider_guarded:
+            for p in items:
+                self.state.reroute_paper(p["index"], "cnki", reason=f"slider_portal:{spec.domain}")
+                rerouted += 1
+            return {"downloaded": 0, "rerouted": rerouted}
+
+        circuit_open = False
+        for paper in items:
+            if has_qa_stop_signal(self.workspace):
+                break
+            if circuit_open:
+                self.state.reroute_paper(paper["index"], "cnki", reason=f"domain_slider_circuit_open:{domain_key}")
+                rerouted += 1
+                continue
+
+            article_url = strip_pua(paper.get("url") or "")
+            pdf_url = strip_pua(paper.get("pdf_url") or "")
+            if not pdf_url and not article_url:
+                self.state.reroute_paper(paper["index"], "cnki", reason="no_oa_url")
+                rerouted += 1
+                continue
+
+            try:
+                if not pdf_url:
+                    st_a, _, html_bytes = direct_http_get(
+                        article_url,
+                        timeout=20.0,
+                        wall_clock_deadline=45.0,
+                        bypass_proxy=True,
+                        legacy_tls=True,
+                    )
+                    if st_a != 200 or is_slider_guard_html(html_bytes):
+                        if is_slider_guard_html(html_bytes):
+                            circuit_open = True
+                        self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_article_blocked_{st_a}")
+                        rerouted += 1
+                        continue
+                    pdf_url = extract_portal_pdf_url(article_url, html_bytes.decode("utf-8", errors="ignore"))
+                    if not pdf_url:
+                        self.state.reroute_paper(paper["index"], "cnki", reason="oa_pdf_url_not_found")
+                        rerouted += 1
+                        continue
+
+                hdrs = {"Referer": article_url} if article_url else {}
+                st_p, _, data = direct_http_get(
+                    pdf_url,
+                    headers=hdrs,
+                    timeout=25.0,
+                    wall_clock_deadline=deadline,
+                    bypass_proxy=True,
+                    legacy_tls=True,
+                )
+                if st_p != 200:
+                    self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_pdf_http_{st_p}")
+                    rerouted += 1
+                    continue
+
+                if b"%PDF-" not in data[:1024]:
+                    if is_slider_guard_html(data):
+                        circuit_open = True
+                    self.state.reroute_paper(paper["index"], "cnki", reason="oa_slider_or_html")
+                    rerouted += 1
+                    continue
+
+                ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+                scanned_ok, scanned_pages = (False, 0)
+                if not ok:
+                    scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
+                if not ok and not scanned_ok:
+                    self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_verify_fail:{msg}")
+                    rerouted += 1
+                    continue
+
+                final_pages = pages if ok else scanned_pages
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
+                sha = hashlib.sha256(data).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                self.state.mark_downloaded(paper["index"], "cn_oa", rel, sha, final_pages, msg)
+                self.emitter.record_landed(paper, saved, data, final_pages, ok, msg)
+                downloaded += 1
+            except Exception as e:
+                self.state.reroute_paper(paper["index"], "cnki", reason=f"oa_err:{type(e).__name__}")
+                rerouted += 1
+            finally:
+                if self.pause_seconds > 0:
+                    time.sleep(self.pause_seconds)
+
+        return {"downloaded": downloaded, "rerouted": rerouted}
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        by_domain: dict[str, tuple[ChinesePortalSpec | None, list[dict[str, Any]]]] = {}
+        for p in papers:
+            key, spec = self._group_key(p)
+            if key not in by_domain:
+                by_domain[key] = (spec, [])
+            by_domain[key][1].append(p)
+
+        total_dl = 0
+        total_rerouted = 0
+        with ThreadPoolExecutor(max_workers=max(1, min(6, len(by_domain)))) as pool:
+            futs = [
+                pool.submit(self._run_domain, key, spec, items)
+                for key, (spec, items) in by_domain.items()
+            ]
+            for fut in as_completed(futs):
+                r = fut.result()
+                total_dl += r["downloaded"]
+                total_rerouted += r["rerouted"]
+        return {"downloaded": total_dl, "rerouted_to_cnki": total_rerouted, "stop_kind": "done"}
+
+
+class OpenAlexOAChannel:
+    """Polite OpenAlex lookup for legitimate OA author copies (e.g., unsubscribed INFORMS papers)."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        api_base: str = "https://api.openalex.org",
+        mailto: str = "campus-paper-downloader@example.org",
+        pause_seconds: float = 0.2,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.api_base = api_base.rstrip("/")
+        self.mailto = mailto
+        self.pause_seconds = pause_seconds
+
+    def _candidate_pdf_urls(self, work: dict[str, Any]) -> list[str]:
+        urls: list[str] = []
+        best = work.get("best_oa_location") or {}
+        if best.get("pdf_url"):
+            urls.append(str(best["pdf_url"]))
+        for loc in work.get("oa_locations") or []:
+            u = (loc or {}).get("pdf_url")
+            if u and str(u) not in urls:
+                urls.append(str(u))
+        return urls
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        downloaded = 0
+        unavailable = 0
+        for paper in papers:
+            if has_qa_stop_signal(self.workspace):
+                break
+            doi = paper.get("doi") or ""
+            if not doi:
+                self.state.mark_unavailable(paper["index"], "openalex_no_doi")
+                unavailable += 1
+                continue
+
+            api_url = f"{self.api_base}/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+            try:
+                st, _, body = direct_http_get(
+                    api_url,
+                    headers={"User-Agent": f"campus-paper-downloader/2.0 (mailto:{self.mailto})"},
+                    timeout=15.0,
+                    wall_clock_deadline=30.0,
+                    bypass_proxy=False,
+                    allow_curl_fallback=False,
+                )
+                if st != 200:
+                    self.state.mark_unavailable(paper["index"], f"openalex_http_{st}")
+                    unavailable += 1
+                    continue
+                work = json.loads(body.decode("utf-8", errors="ignore"))
+                candidates = self._candidate_pdf_urls(work)
+                got = False
+                for pdf_url in candidates:
+                    try:
+                        pst, _, data = direct_http_get(
+                            pdf_url,
+                            timeout=20.0,
+                            wall_clock_deadline=60.0,
+                            bypass_proxy=False,
+                            allow_curl_fallback=False,
+                        )
+                        if pst != 200 or b"%PDF-" not in data[:1024]:
+                            continue
+                        ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+                        if not ok:
+                            continue
+                        saved = campus_dl.save_atomic(self.workspace, paper, data)
+                        sha = hashlib.sha256(data).hexdigest()
+                        rel = f"{paper['folder']}/{paper['filename']}"
+                        self.state.mark_downloaded(paper["index"], "openalex_oa", rel, sha, pages, f"oa:{msg}")
+                        self.emitter.record_landed(paper, saved, data, pages, True, f"oa:{msg}")
+                        downloaded += 1
+                        got = True
+                        break
+                    except Exception:
+                        continue
+                if not got:
+                    self.state.mark_unavailable(paper["index"], "no_verified_oa_copy")
+                    unavailable += 1
+            except Exception as e:
+                self.state.mark_unavailable(paper["index"], f"openalex_err:{type(e).__name__}")
+                unavailable += 1
+            finally:
+                if self.pause_seconds > 0:
+                    time.sleep(self.pause_seconds)
+
+        return {"downloaded": downloaded, "unavailable": unavailable, "stop_kind": "done"}

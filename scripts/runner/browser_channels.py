@@ -1,0 +1,578 @@
+"""Single-owner Chrome CDP publisher channels enforcing verified campus rate-limit quotas."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import time
+import urllib.parse
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import campus_dl
+from .browser import BrowserClient
+from .config import PUBLISHER_QUOTAS
+from .http_channels import _looks_like_scanned_cjk_pdf
+from .qa_batch import BatchEmitter, has_qa_stop_signal
+from .state import RunState
+
+CHALLENGE_RE = re.compile(
+    r"(?:cloudflare|just a moment|安全验证|turnstile|captcha|not been recognised|apm_do_not_touch)",
+    re.IGNORECASE,
+)
+CPE_CODE_RE = re.compile(r"CPE\d+", re.IGNORECASE)
+IEEE_IFRAME_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def _strip_html(text: str) -> str:
+    cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text or "", flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_challenge(status: int, preview: str) -> bool:
+    if status in (403, 429):
+        return True
+    return bool(CHALLENGE_RE.search(preview or ""))
+
+
+def run_elsevier_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    pii_map: dict[str, str],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    batch_size: int | None = None,
+    max_per_window: int | None = None,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download Elsevier papers via ScienceDirect official multi-article ZIP endpoint."""
+    quota = PUBLISHER_QUOTAS["elsevier"]
+    b_size = batch_size if batch_size is not None else quota.batch_size
+    max_win = max_per_window if max_per_window is not None else quota.max_per_window
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+
+    ready_items = [p for p in papers if pii_map.get(p.get("doi", ""))]
+    if not ready_items:
+        return {"downloaded": 0, "stop_kind": "done", "reason": "no_resolved_piis"}
+
+    browser.ensure_tab("elsevier", quota.origin_url, background=True)
+    papers_by_idx = {int(p["index"]): p for p in ready_items}
+    idx_by_pii = {pii_map[p["doi"]].upper(): int(p["index"]) for p in ready_items}
+    all_piis = list(pii_map.values())
+
+    target = ready_items[:max_win]
+    downloaded = 0
+
+    for i in range(0, len(target), b_size):
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+
+        chunk = target[i : i + b_size]
+        send_piis = [pii_map[p["doi"]] for p in chunk]
+        # ScienceDirect /sdfe/pdf/download rejects single-PII ZIP requests with 403 -> pair with helper PII
+        if len(send_piis) == 1:
+            helper = next((x for x in all_piis if x != send_piis[0]), "")
+            if not helper:
+                state.mark_failed(chunk[0]["index"], "elsevier_need_helper_pii")
+                break
+            send_piis.append(helper)
+
+        tok_url = (
+            "https://www.sciencedirect.com/journal/issue/pdf-token?pii="
+            + urllib.parse.quote(json.dumps(send_piis))
+        )
+        r1 = browser.fetch_chunked("elsevier", tok_url, timeout_ms=25_000)
+        if not r1.ok:
+            if r1.status in (403, 429):
+                browser.bring_to_front("elsevier")
+                state.set_channel_blocked_human("elsevier", f"token_http_{r1.status}", r1.url)
+                return {
+                    "downloaded": downloaded,
+                    "stop_kind": "blocked_human",
+                    "reason": f"token_http_{r1.status}",
+                    "tab_url": r1.url,
+                }
+            return {"downloaded": downloaded, "stop_kind": "error", "reason": f"token_http_{r1.status}"}
+
+        try:
+            token = json.loads(r1.body_bytes.decode("utf-8", errors="ignore")).get("token", "")
+        except Exception:
+            token = ""
+        if not token:
+            browser.bring_to_front("elsevier")
+            state.set_channel_blocked_human("elsevier", "elsevier_missing_pdf_token", r1.url)
+            return {
+                "downloaded": downloaded,
+                "stop_kind": "blocked_human",
+                "reason": "elsevier_missing_pdf_token",
+                "tab_url": r1.url,
+            }
+
+        params = [("token", token)] + [("pii", pii) for pii in send_piis]
+        form_body = urllib.parse.urlencode(params)
+        r2 = browser.fetch_chunked(
+            "elsevier",
+            "https://www.sciencedirect.com/sdfe/pdf/download",
+            method="POST",
+            headers={
+                "Accept": "application/octet-stream",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body=form_body,
+            timeout_ms=quota.timeout_ms,
+        )
+
+        # HTTP 204 / 0-byte means institutional IP hit UTC daily ZIP quota -> STOP immediately!
+        if r2.status == 204 or (r2.ok and len(r2.body_bytes) == 0):
+            state.set_channel_utc_paused("elsevier", "http_204_daily_quota")
+            return {
+                "downloaded": downloaded,
+                "stop_kind": "utc_paused",
+                "reason": "http_204_daily_quota",
+            }
+
+        if not r2.ok:
+            readable = _strip_html(r2.text_preview or r2.body_bytes[:4000].decode("utf-8", errors="ignore"))
+            cpe = CPE_CODE_RE.search(readable)
+            if r2.status == 403 and cpe and cpe.group(0).upper() == "CPE00001":
+                state.set_channel_cooling("elsevier", quota.cooldown_seconds, "elsevier_403_CPE00001")
+                return {
+                    "downloaded": downloaded,
+                    "stop_kind": "cooling",
+                    "reason": "elsevier_403_CPE00001",
+                }
+            browser.bring_to_front("elsevier")
+            reason = f"elsevier_dl_http_{r2.status}:{cpe.group(0) if cpe else 'session_refresh_needed'}"
+            state.set_channel_blocked_human("elsevier", reason, r2.url)
+            return {
+                "downloaded": downloaded,
+                "stop_kind": "blocked_human",
+                "reason": reason,
+                "tab_url": r2.url,
+            }
+
+        wanted_indices = [int(p["index"]) for p in chunk]
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(r2.body_bytes))
+        except zipfile.BadZipFile:
+            browser.bring_to_front("elsevier")
+            state.set_channel_blocked_human("elsevier", "elsevier_invalid_zip_challenge", r2.url)
+            return {
+                "downloaded": downloaded,
+                "stop_kind": "blocked_human",
+                "reason": "elsevier_invalid_zip_challenge",
+                "tab_url": r2.url,
+            }
+
+        remaining_candidates = list(wanted_indices)
+        with zf:
+            for info in zf.infolist():
+                if info.is_dir() or not info.filename.lower().endswith(".pdf"):
+                    continue
+                pdf_bytes = zf.read(info)
+                paper, pages, msg = campus_dl.PDFVerifier.match_zip_entry(
+                    pdf_bytes, info.filename, remaining_candidates, papers_by_idx, idx_by_pii
+                )
+                if paper is not None:
+                    saved = campus_dl.save_atomic(workspace, paper, pdf_bytes)
+                    sha = hashlib.sha256(pdf_bytes).hexdigest()
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "elsevier", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, pdf_bytes, pages, True, msg)
+                    downloaded += 1
+                    if int(paper["index"]) in remaining_candidates:
+                        remaining_candidates.remove(int(paper["index"]))
+
+        for miss_idx in remaining_candidates:
+            state.mark_failed(miss_idx, "elsevier_missing_from_zip")
+
+        if pause > 0 and i + b_size < len(target):
+            time.sleep(pause)
+
+    if len(ready_items) > max_win:
+        state.set_channel_cooling("elsevier", quota.cooldown_seconds, "elsevier_window_limit_reached")
+        return {"downloaded": downloaded, "stop_kind": "cooling", "reason": "elsevier_window_limit_reached"}
+
+    return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def _run_direct_browser_pdf_channel(
+    channel: str,
+    url_builder,
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    quota = PUBLISHER_QUOTAS[channel]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+    browser.ensure_tab(channel, quota.origin_url, background=True)
+    downloaded = 0
+
+    for paper in papers:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+        doi = paper.get("doi") or ""
+        if not doi:
+            state.mark_failed(paper["index"], "missing_doi")
+            continue
+
+        url = url_builder(doi)
+        res = browser.fetch_chunked(channel, url, timeout_ms=quota.timeout_ms)
+        if not res.ok:
+            if _is_challenge(res.status, res.text_preview):
+                browser.bring_to_front(channel)
+                reason = f"{channel}_challenge_http_{res.status}"
+                state.set_channel_blocked_human(channel, reason, res.url)
+                return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+            state.mark_failed(paper["index"], f"http_{res.status}")
+        elif b"%PDF-" not in res.body_bytes[:1024]:
+            if _is_challenge(200, res.text_preview):
+                browser.bring_to_front(channel)
+                reason = f"{channel}_cloudflare_html"
+                state.set_channel_blocked_human(channel, reason, res.url)
+                return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+            state.mark_failed(paper["index"], "non_pdf_no_access")
+        else:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
+            if ok:
+                saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                sha = hashlib.sha256(res.body_bytes).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                state.mark_downloaded(paper["index"], channel, rel, sha, pages, msg)
+                emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+
+        if pause > 0:
+            time.sleep(pause)
+
+    return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def run_tf_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    return _run_direct_browser_pdf_channel(
+        channel="tf",
+        url_builder=lambda doi: f"https://www.tandfonline.com/doi/pdf/{doi}?download=true",
+        browser=browser,
+        papers=papers,
+        workspace=workspace,
+        state=state,
+        emitter=emitter,
+        pause_seconds=pause_seconds,
+    )
+
+
+def run_wiley_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    return _run_direct_browser_pdf_channel(
+        channel="wiley",
+        url_builder=lambda doi: f"https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
+        browser=browser,
+        papers=papers,
+        workspace=workspace,
+        state=state,
+        emitter=emitter,
+        pause_seconds=pause_seconds,
+    )
+
+
+def run_ieee_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    ieee_map: dict[str, str],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Two-step IEEE Xplore downloader enforcing max 10 articles per 18-minute window."""
+    quota = PUBLISHER_QUOTAS["ieee"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+    ready_items = [p for p in papers if ieee_map.get(p.get("doi", ""))]
+    if not ready_items:
+        return {"downloaded": 0, "stop_kind": "done", "reason": "no_ieee_arnumbers"}
+
+    browser.ensure_tab("ieee", quota.origin_url, background=True)
+    downloaded = 0
+    window_items = ready_items[: quota.max_per_window]
+
+    for paper in window_items:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+        arn = ieee_map.get(paper["doi"], "")
+        r1 = browser.fetch_chunked(
+            "ieee",
+            f"https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber={arn}",
+            timeout_ms=quota.timeout_ms,
+        )
+        html = r1.body_bytes.decode("utf-8", errors="ignore") if r1.body_bytes else r1.text_preview
+        m = IEEE_IFRAME_RE.search(html)
+        if not m or "?denied=" in (r1.url or "").lower():
+            state.set_channel_cooling("ieee", quota.cooldown_seconds, "ieee_denied_window_cooldown")
+            return {"downloaded": downloaded, "stop_kind": "cooling", "reason": "ieee_denied_window_cooldown"}
+
+        src = m.group(1)
+        pdf_url = src if src.startswith("http") else f"https://ieeexplore.ieee.org{src}"
+        r2 = browser.fetch_chunked("ieee", pdf_url, timeout_ms=quota.timeout_ms)
+        if not r2.ok or b"%PDF-" not in r2.body_bytes[:1024]:
+            if _is_challenge(r2.status, r2.text_preview):
+                state.set_channel_cooling("ieee", quota.cooldown_seconds, f"ieee_pdf_blocked_{r2.status}")
+                return {"downloaded": downloaded, "stop_kind": "cooling", "reason": f"ieee_pdf_blocked_{r2.status}"}
+            state.mark_failed(paper["index"], f"ieee_pdf_http_{r2.status}")
+        else:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(r2.body_bytes, paper)
+            if ok:
+                saved = campus_dl.save_atomic(workspace, paper, r2.body_bytes)
+                sha = hashlib.sha256(r2.body_bytes).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                state.mark_downloaded(paper["index"], "ieee", rel, sha, pages, msg)
+                emitter.record_landed(paper, saved, r2.body_bytes, pages, True, msg)
+                downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+
+        if pause > 0:
+            time.sleep(pause)
+
+    if len(ready_items) > quota.max_per_window:
+        state.set_channel_cooling("ieee", quota.cooldown_seconds, "ieee_window_10_reached")
+        return {"downloaded": downloaded, "stop_kind": "cooling", "reason": "ieee_window_10_reached"}
+
+    return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def run_sage_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    quota = PUBLISHER_QUOTAS["sage"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+    browser.ensure_tab("sage", quota.origin_url, background=True)
+    downloaded = 0
+
+    for paper in papers:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+        doi = paper.get("doi") or ""
+        article_url = paper.get("url") or (f"https://sage.cnpereading.com/doi/{doi}" if doi else "")
+        if not article_url:
+            state.mark_failed(paper["index"], "sage_missing_url")
+            continue
+        if hasattr(browser, "sage_download_article"):
+            res = browser.sage_download_article("sage", article_url, timeout_ms=quota.timeout_ms)
+        else:
+            res = browser.fetch_chunked("sage", article_url, timeout_ms=quota.timeout_ms)
+        if res.ok and b"%PDF-" in res.body_bytes[:1024]:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
+            if ok:
+                saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                sha = hashlib.sha256(res.body_bytes).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                state.mark_downloaded(paper["index"], "sage", rel, sha, pages, msg)
+                emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+        elif _is_challenge(res.status, res.text_preview):
+            browser.bring_to_front("sage")
+            state.set_channel_blocked_human("sage", f"sage_challenge_{res.status}", res.url)
+            return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": f"sage_challenge_{res.status}"}
+        else:
+            state.mark_failed(paper["index"], res.error or f"sage_http_{res.status}")
+        if pause > 0:
+            time.sleep(pause)
+    return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def run_informs_probe_or_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    enable_oa_fallback: bool = True,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Probe 1 INFORMS article first; on 403 immediately mark unsubscribed & reroute to OpenAlex OA."""
+    if not papers:
+        return {"downloaded": 0, "stop_kind": "done"}
+    quota = PUBLISHER_QUOTAS["informs"]
+    browser.ensure_tab("informs", quota.origin_url, background=True)
+    first = papers[0]
+    doi = first.get("doi") or ""
+    if not doi:
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    probe_url = f"https://pubsonline.informs.org/doi/pdf/{doi}?download=true"
+    res = browser.fetch_chunked("informs", probe_url, timeout_ms=quota.timeout_ms)
+    if res.status == 403 or (not res.ok and not _is_challenge(0, res.text_preview)):
+        state.set_channel_unsubscribed("informs", f"probe_http_{res.status}")
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason="informs_unsubscribed_oa_fallback")
+            else:
+                state.mark_unavailable(p["index"], "informs_unsubscribed")
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": f"probe_http_{res.status}"}
+
+    downloaded = 0
+    if res.ok and b"%PDF-" in res.body_bytes[:1024]:
+        ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, first)
+        if ok:
+            saved = campus_dl.save_atomic(workspace, first, res.body_bytes)
+            sha = hashlib.sha256(res.body_bytes).hexdigest()
+            rel = f"{first['folder']}/{first['filename']}"
+            state.mark_downloaded(first["index"], "informs", rel, sha, pages, msg)
+            emitter.record_landed(first, saved, res.body_bytes, pages, True, msg)
+            downloaded += 1
+
+    if len(papers) > 1:
+        rest = _run_direct_browser_pdf_channel(
+            channel="informs",
+            url_builder=lambda d: f"https://pubsonline.informs.org/doi/pdf/{d}?download=true",
+            browser=browser,
+            papers=papers[1:],
+            workspace=workspace,
+            state=state,
+            emitter=emitter,
+            pause_seconds=pause_seconds,
+        )
+        rest["downloaded"] = downloaded + rest.get("downloaded", 0)
+        return rest
+    return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def _match_downloaded_cnki_pdf(
+    downloads_dir: Path,
+    before_files: set[Path],
+    paper: dict[str, Any],
+    poll_timeout: float,
+) -> Path | None:
+    """Wait for Chrome to finish writing a new PDF into its Downloads dir matching paper."""
+    deadline = time.monotonic() + max(1.0, poll_timeout)
+    while time.monotonic() <= deadline:
+        current = [
+            p
+            for p in downloads_dir.glob("*.pdf")
+            if p not in before_files and p.is_file() and p.stat().st_size >= 15_000
+        ]
+        # Ignore while a .crdownload sibling is actively writing
+        crdownloads = list(downloads_dir.glob("*.crdownload"))
+        if current and not crdownloads:
+            # Prefer highest CJK filename overlap with title, else newest
+            title_cjk = "".join(re.findall(r"[\u4e00-\u9fff]", paper.get("title") or ""))
+            def _rank(path: Path) -> tuple[int, float]:
+                stem_cjk = "".join(re.findall(r"[\u4e00-\u9fff]", path.stem))
+                overlap = sum(1 for ch in title_cjk if ch in stem_cjk) if title_cjk else 0
+                return (overlap, path.stat().st_mtime)
+            current.sort(key=_rank, reverse=True)
+            return current[0]
+        time.sleep(0.2)
+    return None
+
+
+def run_cnki_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    downloads_dir: Path | None = None,
+    pause_seconds: float | None = None,
+    poll_timeout: float = 18.0,
+) -> dict[str, Any]:
+    """Staggered multi-tab CNKI collector preserving Referer & handling puzzle CAPTCHA cleanly."""
+    quota = PUBLISHER_QUOTAS["cnki"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+
+    if downloads_dir is None:
+        detected = campus_dl._detect_browser_downloads()
+        dl_str = detected.get("chrome") or detected.get("edge") or str(Path.home() / "Downloads")
+        downloads_dir = Path(dl_str)
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+
+    tab_keys = [f"cnki_{i}" for i in range(max(1, min(3, len(papers))))]
+    for tk in tab_keys:
+        browser.ensure_tab(tk, quota.origin_url, background=True)
+
+    downloaded = 0
+    for pos, paper in enumerate(papers):
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+        tk = tab_keys[pos % len(tab_keys)]
+        before = set(downloads_dir.glob("*.pdf"))
+        ev = browser.cnki_trigger_download(tk, paper)
+        ev_status = ev.get("status", "")
+
+        if ev_status in {"captcha", "session_expired"}:
+            browser.bring_to_front(tk)
+            reason = ev.get("reason") or f"cnki_{ev_status}"
+            tab_url = ev.get("url") or ""
+            state.set_channel_blocked_human("cnki", reason, tab_url)
+            return {
+                "downloaded": downloaded,
+                "stop_kind": "blocked_human",
+                "reason": reason,
+                "tab_url": tab_url,
+            }
+
+        if ev_status != "triggered":
+            state.mark_failed(paper["index"], ev.get("reason") or f"cnki_{ev_status}")
+            continue
+
+        landed = _match_downloaded_cnki_pdf(downloads_dir, before, paper, poll_timeout=poll_timeout)
+        if landed is None:
+            state.mark_failed(paper["index"], "cnki_download_timeout")
+            continue
+
+        data = landed.read_bytes()
+        ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+        scanned_ok, scanned_pages = (False, 0)
+        if not ok:
+            scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
+
+        if ok or scanned_ok:
+            final_pages = pages if ok else scanned_pages
+            saved = campus_dl.save_atomic(workspace, paper, data)
+            sha = hashlib.sha256(data).hexdigest()
+            rel = f"{paper['folder']}/{paper['filename']}"
+            state.mark_downloaded(paper["index"], "cnki", rel, sha, final_pages, msg)
+            emitter.record_landed(paper, saved, data, final_pages, ok, msg)
+            downloaded += 1
+            try:
+                os.remove(landed)
+            except OSError:
+                pass
+        else:
+            state.mark_failed(paper["index"], f"cnki_verify_fail:{msg}")
+
+        if pause > 0:
+            time.sleep(pause)
+
+    return {"downloaded": downloaded, "stop_kind": "done"}

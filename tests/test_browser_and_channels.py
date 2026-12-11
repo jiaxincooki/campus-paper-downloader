@@ -1,0 +1,438 @@
+"""TDD tests for Chrome CDP discovery, 3 MiB chunked transfer, and browser publisher channels."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+from runner.browser import (
+    BrowserFetchResult,
+    chunked_fetch_from_evaluator,
+    discover_cdp_endpoint,
+)
+from runner.browser_channels import (
+    run_cnki_batch,
+    run_elsevier_batch,
+    run_ieee_batch,
+    run_informs_probe_or_batch,
+    run_tf_batch,
+)
+from runner.qa_batch import BatchEmitter
+from runner.state import RunState
+
+
+class FakeBrowserClient:
+    """In-memory deterministic fake implementing the BrowserClient contract."""
+
+    def __init__(self, handler, downloads_dir: Path | None = None):
+        self.handler = handler
+        self.downloads_dir = downloads_dir
+        self.ensured_tabs: list[tuple[str, str]] = []
+        self.foregrounded: list[str] = []
+        self.cnki_events: list[dict[str, Any]] = []
+
+    def ensure_tab(self, key: str, origin_url: str, background: bool = True) -> None:
+        self.ensured_tabs.append((key, origin_url))
+
+    def bring_to_front(self, key: str) -> None:
+        self.foregrounded.append(key)
+
+    def fetch_chunked(
+        self,
+        key: str,
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: str | None = None,
+        timeout_ms: int = 25_000,
+    ) -> BrowserFetchResult:
+        return self.handler(key, url, method, headers or {}, body)
+
+    def cnki_trigger_download(self, tab_key: str, paper: dict[str, Any]) -> dict[str, Any]:
+        return self.handler(tab_key, "cnki_trigger", "NAV", {}, paper)
+
+
+def test_discover_cdp_endpoint_reads_chrome_136_devtools_active_port(tmp_path: Path):
+    user_data = tmp_path / "ChromeUserData"
+    user_data.mkdir()
+    (user_data / "DevToolsActivePort").write_text("54321\n/devtools/browser/abc-def-123\n", encoding="utf-8")
+
+    url = discover_cdp_endpoint(explicit_url="", probe_port=0, user_data_dirs=[user_data])
+    assert url == "ws://127.0.0.1:54321/devtools/browser/abc-def-123"
+
+
+def test_chunked_fetch_from_evaluator_reassembles_multi_slice_binary():
+    payload = b"%PDF-1.7\n" + (b"X" * 50_000) + b"\n%%EOF"
+    store: dict[str, bytes] = {}
+
+    def fake_eval(js: str, arg: Any = None):
+        if "__cpd_start" in js:
+            token = "tok_1"
+            store[token] = payload
+            return {
+                "ok": True,
+                "status": 200,
+                "url": arg["url"],
+                "contentType": "application/pdf",
+                "retryAfter": "",
+                "totalBytes": len(payload),
+                "token": token,
+                "textPreview": "",
+                "error": "",
+            }
+        if "__cpd_slice" in js:
+            raw = store[arg["token"]]
+            chunk = raw[arg["offset"] : arg["offset"] + arg["length"]]
+            return base64.b64encode(chunk).decode("ascii")
+        if "__cpd_release" in js:
+            store.pop(arg["token"], None)
+            return True
+        raise AssertionError(f"Unexpected JS: {js}")
+
+    res = chunked_fetch_from_evaluator(
+        fake_eval,
+        url="https://www.sciencedirect.com/sdfe/pdf/download",
+        chunk_bytes=16_384,
+    )
+    assert res.ok is True
+    assert res.status == 200
+    assert res.body_bytes == payload
+    assert store == {}
+
+
+def test_elsevier_channel_handles_zip_download_and_204_utc_quota(tmp_path: Path, pdf_factory, zip_factory):
+    pdf1 = pdf_factory("Exact Branch and Bound for Flow Shop Scheduling\nAuthor: Wei Zhang")
+    pdf2 = pdf_factory("Column Generation for Parallel Machine Scheduling\nAuthor: Ming Li")
+    zip_bytes = zip_factory([("S0377221724000011.pdf", pdf1), ("S0377221724000022.pdf", pdf2)])
+
+    call_count = {"download": 0}
+
+    def handler(key, url, method, headers, body):
+        if "/pdf-token" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=json.dumps({"token": "T1"}).encode())
+        if "/sdfe/pdf/download" in url:
+            call_count["download"] += 1
+            if call_count["download"] == 1:
+                return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=zip_bytes)
+            # Second batch hits daily UTC quota (HTTP 204 empty)
+            return BrowserFetchResult(ok=True, status=204, url=url, body_bytes=b"")
+        raise AssertionError(url)
+
+    papers = [
+        {
+            "index": 1,
+            "title": "Exact Branch and Bound for Flow Shop Scheduling",
+            "authors": "Wei Zhang",
+            "doi": "10.1016/j.ejor.2024.0001",
+            "folder": "EJOR",
+            "filename": "p1.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        },
+        {
+            "index": 2,
+            "title": "Column Generation for Parallel Machine Scheduling",
+            "authors": "Ming Li",
+            "doi": "10.1016/j.ejor.2024.0002",
+            "folder": "EJOR",
+            "filename": "p2.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        },
+        {
+            "index": 3,
+            "title": "Third Paper Hitting Daily Quota",
+            "authors": "Fang Wang",
+            "doi": "10.1016/j.ejor.2024.0003",
+            "folder": "EJOR",
+            "filename": "p3.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        },
+    ]
+    pii_map = {
+        "10.1016/j.ejor.2024.0001": "S0377221724000011",
+        "10.1016/j.ejor.2024.0002": "S0377221724000022",
+        "10.1016/j.ejor.2024.0003": "S0377221724000033",
+    }
+    (tmp_path / "EJOR").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    browser = FakeBrowserClient(handler)
+
+    res = run_elsevier_batch(
+        browser=browser,
+        papers=papers,
+        pii_map=pii_map,
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        batch_size=2,
+        pause_seconds=0.0,
+    )
+    assert res["downloaded"] == 2
+    assert res["stop_kind"] == "utc_paused"
+    assert state.get_channel_state("elsevier")["status"] == "paused_until_utc_midnight"
+    assert (tmp_path / "EJOR" / "p1.pdf").exists()
+    assert (tmp_path / "EJOR" / "p2.pdf").exists()
+
+
+def test_ieee_two_step_and_denied_triggers_18min_cooldown(tmp_path: Path, pdf_factory):
+    pdf1 = pdf_factory("Automated Assembly Scheduling in IEEE TASE\nAuthor: Wei Zhang")
+
+    def handler(key, url, method, headers, body):
+        if "arnumber=10001" in url and "stamp.jsp" in url:
+            return BrowserFetchResult(
+                ok=True,
+                status=200,
+                url=url,
+                body_bytes=b'<html><iframe src="/stampPDF/getPDF.jsp?arnumber=10001&ref=signed123"></iframe></html>',
+            )
+        if "getPDF.jsp" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=pdf1)
+        if "arnumber=10002" in url and "stamp.jsp" in url:
+            return BrowserFetchResult(
+                ok=True,
+                status=200,
+                url="https://ieeexplore.ieee.org/document/10002/?denied=",
+                body_bytes=b"<html>No iframe denied</html>",
+            )
+        raise AssertionError(url)
+
+    papers = [
+        {
+            "index": 1,
+            "title": "Automated Assembly Scheduling in IEEE TASE",
+            "authors": "Wei Zhang",
+            "doi": "10.1109/TASE.2024.10001",
+            "folder": "TASE",
+            "filename": "tase_1.pdf",
+            "publisher": "ieee",
+            "lang": "en",
+        },
+        {
+            "index": 2,
+            "title": "Second IEEE Paper Triggering Quota",
+            "authors": "Ming Li",
+            "doi": "10.1109/TASE.2024.10002",
+            "folder": "TASE",
+            "filename": "tase_2.pdf",
+            "publisher": "ieee",
+            "lang": "en",
+        },
+    ]
+    (tmp_path / "TASE").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    browser = FakeBrowserClient(handler)
+
+    res = run_ieee_batch(
+        browser=browser,
+        papers=papers,
+        ieee_map={"10.1109/TASE.2024.10001": "10001", "10.1109/TASE.2024.10002": "10002"},
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        pause_seconds=0.0,
+    )
+    assert res["downloaded"] == 1
+    assert res["stop_kind"] == "cooling"
+    assert state.get_channel_state("ieee")["status"] == "cooling"
+
+
+def test_tf_cloudflare_brings_tab_to_front_and_blocks_human(tmp_path: Path):
+    def handler(key, url, method, headers, body):
+        return BrowserFetchResult(
+            ok=False,
+            status=403,
+            url=url,
+            body_bytes=b"<html>Just a moment... Cloudflare Turnstile</html>",
+            text_preview="Just a moment... Cloudflare Turnstile",
+        )
+
+    papers = [
+        {
+            "index": 1,
+            "title": "Production Research Study",
+            "authors": "Wei Zhang",
+            "doi": "10.1080/00207543.2024.11111",
+            "folder": "IJPR",
+            "filename": "ijpr_1.pdf",
+            "publisher": "tf",
+            "lang": "en",
+        }
+    ]
+    (tmp_path / "IJPR").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    browser = FakeBrowserClient(handler)
+
+    res = run_tf_batch(browser=browser, papers=papers, workspace=tmp_path, state=state, emitter=emitter, pause_seconds=0.0)
+    assert res["stop_kind"] == "blocked_human"
+    assert "tf" in browser.foregrounded
+
+
+def test_informs_403_probe_reroutes_all_to_openalex_oa(tmp_path: Path):
+    def handler(key, url, method, headers, body):
+        return BrowserFetchResult(ok=False, status=403, url=url, body_bytes=b"Access Denied", text_preview="Access Denied")
+
+    papers = [
+        {
+            "index": i,
+            "title": f"INFORMS Paper {i}",
+            "authors": "Wei Zhang",
+            "doi": f"10.1287/ijoc.2024.000{i}",
+            "folder": "IJOC",
+            "filename": f"ijoc_{i}.pdf",
+            "publisher": "informs",
+            "lang": "en",
+        }
+        for i in (1, 2)
+    ]
+    (tmp_path / "IJOC").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    browser = FakeBrowserClient(handler)
+
+    res = run_informs_probe_or_batch(
+        browser=browser,
+        papers=papers,
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        enable_oa_fallback=True,
+        pause_seconds=0.0,
+    )
+    assert res["stop_kind"] == "unsubscribed"
+    assert state.get_channel_state("informs")["status"] == "unsubscribed"
+    assert state.get_paper_state(1)["channel"] == "openalex_oa"
+    assert state.get_paper_state(2)["channel"] == "openalex_oa"
+
+
+def test_cnki_batch_collects_downloaded_file_and_stops_on_puzzle_captcha(tmp_path: Path, pdf_factory):
+    dl_dir = tmp_path / "chrome_downloads"
+    dl_dir.mkdir()
+    cn_pdf = pdf_factory("柔性作业车间绿色调度研究\n王强，李磊\n摘要：研究柔性作业车间调度。\n1 引言\n正文。")
+
+    def handler(tab_key, action, method, headers, paper):
+        if paper["index"] == 1:
+            # Simulate Chrome saving the CNKI PDF into its download directory
+            (dl_dir / "柔性作业车间绿色调度研究_王强.pdf").write_bytes(cn_pdf)
+            return {"status": "triggered", "url": "https://kns.cnki.net/kcms2/article/abstract?v=1"}
+        return {"status": "captcha", "url": "https://bar.cnki.net/verify", "reason": "cnki_puzzle_captcha"}
+
+    papers = [
+        {
+            "index": 1,
+            "title": "柔性作业车间绿色调度研究",
+            "authors": "王强; 李磊",
+            "cnki_url": "https://kns.cnki.net/kcms2/article/abstract?v=1",
+            "doi": "",
+            "folder": "CNKI",
+            "filename": "cnki_1.pdf",
+            "publisher": "cnki",
+            "lang": "zh",
+        },
+        {
+            "index": 2,
+            "title": "第二篇触发拼图验证的知网论文",
+            "authors": "张三",
+            "cnki_url": "https://kns.cnki.net/kcms2/article/abstract?v=2",
+            "doi": "",
+            "folder": "CNKI",
+            "filename": "cnki_2.pdf",
+            "publisher": "cnki",
+            "lang": "zh",
+        },
+    ]
+    (tmp_path / "CNKI").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    browser = FakeBrowserClient(handler, downloads_dir=dl_dir)
+
+    res = run_cnki_batch(
+        browser=browser,
+        papers=papers,
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        downloads_dir=dl_dir,
+        pause_seconds=0.0,
+        poll_timeout=2.0,
+    )
+    assert res["downloaded"] == 1
+    assert res["stop_kind"] == "blocked_human"
+    assert (tmp_path / "CNKI" / "cnki_1.pdf").exists()
+    # Raw file cleaned from Chrome downloads dir
+    assert not (dl_dir / "柔性作业车间绿色调度研究_王强.pdf").exists()
+
+
+def test_elsevier_403_cpe00001_enters_cooldown_while_plain_403_blocks_human(tmp_path: Path):
+    papers = [
+        {
+            "index": i,
+            "title": f"Elsevier Paper {i}",
+            "authors": "Wei Zhang",
+            "doi": f"10.1016/j.ejor.2024.000{i}",
+            "folder": "EJOR",
+            "filename": f"e{i}.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        }
+        for i in (1, 2)
+    ]
+    pii_map = {
+        "10.1016/j.ejor.2024.0001": "S0377221724000011",
+        "10.1016/j.ejor.2024.0002": "S0377221724000022",
+    }
+    (tmp_path / "EJOR").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+
+    def cpe_handler(key, url, method, headers, body):
+        if "/pdf-token" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=b'{"token":"T1"}')
+        return BrowserFetchResult(
+            ok=False,
+            status=403,
+            url=url,
+            text_preview="<html><body>Error CPE00001 rate limit exceeded</body></html>",
+        )
+
+    res1 = run_elsevier_batch(
+        browser=FakeBrowserClient(cpe_handler),
+        papers=papers,
+        pii_map=pii_map,
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        pause_seconds=0.0,
+    )
+    assert res1["stop_kind"] == "cooling"
+    assert state.get_channel_state("elsevier")["status"] == "cooling"
+
+    def stale_handler(key, url, method, headers, body):
+        if "/pdf-token" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=b'{"token":"T2"}')
+        return BrowserFetchResult(
+            ok=False,
+            status=403,
+            url=url,
+            text_preview="<html><body>Forbidden stale session</body></html>",
+        )
+
+    fb = FakeBrowserClient(stale_handler)
+    res2 = run_elsevier_batch(
+        browser=fb,
+        papers=papers,
+        pii_map=pii_map,
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        pause_seconds=0.0,
+    )
+    assert res2["stop_kind"] == "blocked_human"
+    assert "elsevier" in fb.foregrounded
+
