@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any
 
 import campus_dl
-from .browser import PlaywrightCDPClient, discover_cdp_endpoint
+from .browser import (
+    DEFAULT_DEDICATED_CDP_PORT,
+    PlaywrightCDPClient,
+    discover_cdp_endpoint,
+    launch_dedicated_chrome,
+)
 from .browser_channels import (
     run_cnki_batch,
     run_elsevier_batch,
@@ -37,7 +42,7 @@ from .qa_batch import (
     get_next_unreviewed_batch,
     has_qa_stop_signal,
 )
-from .scheduler import DualTrackScheduler
+from .scheduler import DualTrackScheduler, write_resume_signal
 from .state import RunState
 
 
@@ -334,6 +339,7 @@ def cmd_engine(args: argparse.Namespace) -> None:
             allowed_channels=allowed_channels,
             no_wait=args.no_wait,
             interactive=args.interactive,
+            keep_alive_on_block=getattr(args, "keep_alive_on_block", False),
         )
         exit_code = scheduler.run()
     finally:
@@ -399,6 +405,18 @@ def cmd_qa_verdict(args: argparse.Namespace) -> None:
     print(json.dumps(res, ensure_ascii=False))
 
 
+def cmd_resume(args: argparse.Namespace) -> None:
+    ws = Path(args.workspace)
+    sig = write_resume_signal(ws, note=args.note or "")
+    print(json.dumps({"ok": True, "signal_path": str(sig), "note": args.note or ""}, ensure_ascii=False))
+
+
+def cmd_launch_chrome(args: argparse.Namespace) -> None:
+    profile = Path(args.profile_dir) if args.profile_dir else None
+    info = launch_dedicated_chrome(port=args.port, profile_dir=profile, start_url=args.url)
+    print(json.dumps(info, ensure_ascii=False))
+
+
 def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     """Attach v2.0 subcommands cleanly to campus_dl.py's argument parser."""
     p_prep = sub.add_parser(
@@ -437,6 +455,11 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     p_eng.add_argument("--publishers", default="", help="Optional comma-separated publisher filter (e.g. springer,elsevier,cnki)")
     p_eng.add_argument("--no-wait", action="store_true", help="Exit 43 instead of sleeping when all channels are cooling")
     p_eng.add_argument("--interactive", action="store_true", help="Wait for Enter in terminal on CAPTCHA instead of exiting 42")
+    p_eng.add_argument(
+        "--keep-alive-on-block",
+        action="store_true",
+        help="Keep Chrome CDP connection alive on human verification (resume via `campus_dl.py resume`, avoiding extra Chrome 136+ popups)",
+    )
     p_eng.add_argument("--skip-oa", action="store_true", help="Skip OpenAlex OA fallback for unsubscribed publishers")
     p_eng.add_argument("--skip-resolve", action="store_true", help="Skip Crossref PII / IEEE arnumber pre-resolution")
     p_eng.add_argument("--clear-qa-stop", action="store_true", help="Clear existing .cache/qa_stop_signal.json before running")
@@ -455,9 +478,28 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     p_qv.add_argument("--passed", default="", help="Comma-separated passed paper indices")
     p_qv.add_argument("--fail", default="", help="Comma-separated failed items as index:reason (e.g. 2:wrong_title,5:duplicate)")
 
+    p_res = sub.add_parser("resume", help="Signal a keep-alive engine process to resume after human verification in Chrome")
+    p_res.add_argument("--workspace", required=True, help="Target download root directory")
+    p_res.add_argument("--note", default="", help="Optional note recorded in resume_signal.json")
+
+    p_lc = sub.add_parser(
+        "launch-chrome",
+        help="Launch a dedicated Chrome debugging window (--user-data-dir) with ZERO per-connection remote-debugging popups",
+    )
+    p_lc.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_DEDICATED_CDP_PORT,
+        help=f"CDP debugging port (default: {DEFAULT_DEDICATED_CDP_PORT}, does not conflict with main Chrome 9222)",
+    )
+    p_lc.add_argument("--profile-dir", default="", help="Custom non-default user-data-dir (default: %%LOCALAPPDATA%%\\CampusPaperChrome)")
+    p_lc.add_argument("--url", default="https://www.sciencedirect.com/", help="Initial URL to open")
+
     return {
         "prepare-manifest": cmd_prepare_manifest,
         "engine": cmd_engine,
         "qa-next": cmd_qa_next,
         "qa-verdict": cmd_qa_verdict,
+        "resume": cmd_resume,
+        "launch-chrome": cmd_launch_chrome,
     }

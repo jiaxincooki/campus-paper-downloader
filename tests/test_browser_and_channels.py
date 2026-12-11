@@ -63,6 +63,36 @@ def test_discover_cdp_endpoint_reads_chrome_136_devtools_active_port(tmp_path: P
     assert url == "ws://127.0.0.1:54321/devtools/browser/abc-def-123"
 
 
+def test_discover_cdp_endpoint_prefers_zero_popup_http_port_over_devtools_active_port(tmp_path: Path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    user_data = tmp_path / "ChromeUserData"
+    user_data.mkdir()
+    (user_data / "DevToolsActivePort").write_text("54321\n/devtools/browser/prompt-dialog-ws\n", encoding="utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/browser/zero-popup"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = discover_cdp_endpoint(explicit_url="", probe_ports=[port], user_data_dirs=[user_data])
+        assert url == f"http://127.0.0.1:{port}"
+    finally:
+        srv.shutdown()
+
+
 def test_chunked_fetch_from_evaluator_reassembles_multi_slice_binary():
     payload = b"%PDF-1.7\n" + (b"X" * 50_000) + b"\n%%EOF"
     store: dict[str, bytes] = {}

@@ -257,14 +257,22 @@ def get_next_unreviewed_batch(workspace: Path) -> dict[str, Any]:
     qa_dir = _qa_dir(workspace)
     index_path = qa_dir / "index.json"
     state_path = workspace / ".cache" / "run_state.json"
+    blocked_path = workspace / ".cache" / "blocked.json"
     engine_status = "unknown"
     if state_path.exists():
         engine_status = json.loads(state_path.read_text(encoding="utf-8")).get("engine_status", "unknown")
+    blocked_info: dict[str, Any] | None = None
+    if blocked_path.exists():
+        try:
+            blocked_info = json.loads(blocked_path.read_text(encoding="utf-8"))
+        except Exception:
+            blocked_info = None
 
     if not index_path.exists():
         return {
             "status": "all_done" if engine_status == "done" else "waiting",
             "engine_status": engine_status,
+            "blocked": blocked_info,
             "batch": None,
             "batch_path": "",
         }
@@ -277,6 +285,7 @@ def get_next_unreviewed_batch(workspace: Path) -> dict[str, Any]:
                 return {
                     "status": "ready",
                     "engine_status": engine_status,
+                    "blocked": blocked_info,
                     "batch_path": str(bpath),
                     "batch": json.loads(bpath.read_text(encoding="utf-8")),
                 }
@@ -284,6 +293,7 @@ def get_next_unreviewed_batch(workspace: Path) -> dict[str, Any]:
     return {
         "status": "all_done" if engine_status == "done" else "waiting",
         "engine_status": engine_status,
+        "blocked": blocked_info,
         "total_batches": len(idx_data.get("batches", [])),
         "total_emitted_items": idx_data.get("total_emitted_items", 0),
         "batch": None,

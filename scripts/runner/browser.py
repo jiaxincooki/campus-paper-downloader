@@ -5,12 +5,18 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import subprocess
+import sys
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
 from .config import DEFAULT_CHUNK_BYTES
+
+DEFAULT_DEDICATED_CDP_PORT = 9223
 
 
 @dataclass
@@ -52,25 +58,44 @@ def default_browser_user_data_dirs() -> list[Path]:
     return [p for p in candidates if str(p) and p.exists()]
 
 
+def _probe_http_cdp_port(port: int, timeout: float = 1.0) -> str:
+    url = f"http://127.0.0.1:{port}/json/version"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if data.get("webSocketDebuggerUrl"):
+                return f"http://127.0.0.1:{port}"
+    except Exception:
+        pass
+    return ""
+
+
 def discover_cdp_endpoint(
     explicit_url: str = "",
     probe_port: int = 9222,
+    probe_ports: Sequence[int] | None = None,
     user_data_dirs: list[Path] | None = None,
 ) -> str:
-    """Auto-discover a running desktop Chrome/Edge CDP endpoint (9222 or Chrome 136+ DevToolsActivePort)."""
+    """Auto-discover Chrome/Edge CDP endpoint.
+
+    Prefers classic zero-popup HTTP debugging ports (9223 dedicated profile, then 9222)
+    before falling back to Chrome 136+ DevToolsActivePort (which prompts per connection).
+    """
     if explicit_url:
         return explicit_url.strip()
 
-    if probe_port and probe_port > 0:
-        url = f"http://127.0.0.1:{probe_port}/json/version"
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(url, timeout=1.5) as r:
-                data = json.loads(r.read().decode("utf-8", errors="ignore"))
-                if data.get("webSocketDebuggerUrl"):
-                    return f"http://127.0.0.1:{probe_port}"
-        except Exception:
-            pass
+    if probe_ports is not None:
+        ports_to_try = [int(p) for p in probe_ports if int(p) > 0]
+    elif probe_port and probe_port > 0:
+        ports_to_try = [DEFAULT_DEDICATED_CDP_PORT, int(probe_port)] if int(probe_port) != DEFAULT_DEDICATED_CDP_PORT else [int(probe_port)]
+    else:
+        ports_to_try = []
+
+    for port in ports_to_try:
+        found = _probe_http_cdp_port(port)
+        if found:
+            return found
 
     dirs = user_data_dirs if user_data_dirs is not None else default_browser_user_data_dirs()
     for base in dirs:
@@ -84,6 +109,85 @@ def discover_cdp_endpoint(
         except Exception:
             continue
     return ""
+
+
+def find_chrome_executable() -> str:
+    """Locate desktop Chrome or Edge executable for zero-popup dedicated debugging launch."""
+    if sys.platform == "win32":
+        candidates = [
+            Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", "")) / "Microsoft/Edge/Application/msedge.exe",
+        ]
+        for p in candidates:
+            if p.exists():
+                return str(p)
+    elif sys.platform == "darwin":
+        for p in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ):
+            if Path(p).exists():
+                return p
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return ""
+
+
+def launch_dedicated_chrome(
+    port: int = DEFAULT_DEDICATED_CDP_PORT,
+    profile_dir: Path | None = None,
+    start_url: str = "https://www.sciencedirect.com/",
+    wait_seconds: float = 8.0,
+) -> dict[str, Any]:
+    """Launch an isolated Chrome window with --remote-debugging-port & non-default --user-data-dir.
+
+    Per Chrome 136+ official behavior, non-default --user-data-dir runs cleanly alongside the
+    user's main Chrome and connects with ZERO per-connection 'Allow remote debugging?' popups.
+    """
+    existing = _probe_http_cdp_port(port)
+    if existing:
+        return {"cdp_url": existing, "port": port, "already_running": True, "profile_dir": str(profile_dir or "")}
+
+    exe = find_chrome_executable()
+    if not exe:
+        raise RuntimeError("Could not locate Chrome or Edge executable on this machine.")
+
+    if profile_dir is None:
+        base = Path(os.environ.get("LOCALAPPDATA", "")) if sys.platform == "win32" else (Path.home() / ".cache")
+        profile_dir = base / "CampusPaperChrome"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        exe,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        start_url,
+    ]
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+
+    deadline = time.monotonic() + max(2.0, wait_seconds)
+    while time.monotonic() < deadline:
+        found = _probe_http_cdp_port(port, timeout=0.6)
+        if found:
+            return {
+                "cdp_url": found,
+                "port": port,
+                "pid": proc.pid,
+                "already_running": False,
+                "profile_dir": str(profile_dir),
+            }
+        time.sleep(0.25)
+    raise RuntimeError(f"Chrome launched (pid={proc.pid}) but CDP port {port} did not respond within {wait_seconds}s.")
 
 
 _JS_START_FETCH = """

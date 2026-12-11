@@ -248,3 +248,121 @@ def test_scheduler_does_not_infinite_loop_when_channel_finishes_with_failed_item
     assert sched.run() == EXIT_OK
     assert calls["tf"] == 1
 
+
+def test_scheduler_flushes_tail_qa_batch_before_entering_cooling_sleep(tmp_path: Path, pdf_factory):
+    papers = [
+        {
+            "index": i,
+            "title": f"Elsevier Cooling Paper {i}",
+            "authors": "Wei Zhang",
+            "doi": f"10.1016/j.cie.2024.000{i}",
+            "folder": "CAIE",
+            "filename": f"p{i}.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        }
+        for i in (1, 2, 3)
+    ]
+    (tmp_path / "CAIE").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    flushed_before_sleep = {"seen": False}
+
+    def fake_browser_runner(channel: str, items: list[dict]):
+        # Download 2 of 3 papers (< batch_size=10), then enter cooling
+        if state.get_paper_state(1)["status"] == "pending":
+            for p in items[:2]:
+                data = pdf_factory(f"{p['title']}\nAuthor: {p['authors']}")
+                dest = tmp_path / "CAIE" / p["filename"]
+                dest.write_bytes(data)
+                state.mark_downloaded(p["index"], "elsevier", f"CAIE/{p['filename']}", f"h{p['index']}", 5, "ok")
+                emitter.record_landed(p, dest, data, 5, True, "ok")
+            state.set_channel_cooling("elsevier", seconds=3, reason="elsevier_window_limit_reached")
+            return {"downloaded": 2, "stop_kind": "cooling", "reason": "elsevier_window_limit_reached"}
+        # Second window completes #3
+        p = items[0]
+        data = pdf_factory(f"{p['title']}\nAuthor: {p['authors']}")
+        dest = tmp_path / "CAIE" / p["filename"]
+        dest.write_bytes(data)
+        state.mark_downloaded(p["index"], "elsevier", f"CAIE/{p['filename']}", "h3", 5, "ok")
+        emitter.record_landed(p, dest, data, 5, True, "ok")
+        return {"downloaded": 1, "stop_kind": "done"}
+
+    def fake_sleep(_sec: float):
+        # Verify the 2-paper tail batch was ALREADY flushed onto disk BEFORE cooling sleep!
+        if (tmp_path / ".cache" / "qa_batches" / "batch_001.json").exists():
+            flushed_before_sleep["seen"] = True
+        # Fast-forward channel cooldown so test finishes instantaneously
+        state.set_channel_ready("elsevier")
+
+    sched = DualTrackScheduler(
+        workspace=tmp_path,
+        papers=papers,
+        state=state,
+        emitter=emitter,
+        http_runner=lambda ch, items: {"downloaded": 0, "stop_kind": "done"},
+        browser_runner=fake_browser_runner,
+        no_wait=False,
+        interactive=False,
+        sleep_fn=fake_sleep,
+    )
+    assert sched.run() == EXIT_OK
+    assert flushed_before_sleep["seen"] is True
+
+
+def test_scheduler_keep_alive_on_block_resumes_in_process_via_signal_file(tmp_path: Path):
+    from runner.scheduler import write_resume_signal
+
+    papers = [
+        {
+            "index": 1,
+            "title": "CNKI Paper",
+            "authors": "王强",
+            "doi": "",
+            "folder": "CNKI",
+            "filename": "p1.pdf",
+            "publisher": "cnki",
+            "lang": "zh",
+        }
+    ]
+    (tmp_path / "CNKI").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    attempts = {"n": 0}
+
+    def fake_browser_runner(channel: str, items: list[dict]):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            state.set_channel_blocked_human("cnki", "cnki_puzzle_captcha", "https://bar.cnki.net/verify")
+            return {
+                "downloaded": 0,
+                "stop_kind": "blocked_human",
+                "reason": "cnki_puzzle_captcha",
+                "tab_url": "https://bar.cnki.net/verify",
+            }
+        state.mark_downloaded(1, "cnki", "CNKI/p1.pdf", "h1", 6, "ok")
+        return {"downloaded": 1, "stop_kind": "done"}
+
+    def fake_sleep(_sec: float):
+        # On first poll while paused, confirm blocked.json exists and send resume signal
+        assert (tmp_path / ".cache" / "blocked.json").exists()
+        write_resume_signal(tmp_path, note="user_solved_puzzle")
+
+    sched = DualTrackScheduler(
+        workspace=tmp_path,
+        papers=papers,
+        state=state,
+        emitter=emitter,
+        http_runner=lambda ch, items: {"downloaded": 0, "stop_kind": "done"},
+        browser_runner=fake_browser_runner,
+        no_wait=True,
+        interactive=False,
+        keep_alive_on_block=True,
+        sleep_fn=fake_sleep,
+    )
+    assert sched.run() == EXIT_OK
+    assert attempts["n"] == 2
+    assert not (tmp_path / ".cache" / "blocked.json").exists()
+    assert not (tmp_path / ".cache" / "resume_signal.json").exists()
+
+

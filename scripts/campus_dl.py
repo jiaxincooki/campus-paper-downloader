@@ -1388,16 +1388,24 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
     ip_info = report["public_ip"]
     cc = (ip_info.get("countryCode") or "").upper()
     isp_str = f"{ip_info.get('isp', '')} {ip_info.get('org', '')} {ip_info.get('as', '')}"
+    sd = next((x for x in report["hosts"] if x["host"] == "www.sciencedirect.com"), {})
+    sd_fast_direct = bool(sd.get("tcp_443_ok")) and float(sd.get("tcp_ms") or 9999) < 80.0
     if cc and cc != "CN":
-        recs.append(
-            f"Outbound IP ({ip_info.get('query')}, {cc} / {isp_str.strip()}) looks like an overseas proxy/VPN. "
-            "Add publisher domains (sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com, "
-            "tandfonline.com, taylorfrancis.com, informs.org, doi.org) to DIRECT rules in v2rayN/Clash without turning off your whole proxy."
-        )
+        if sd_fast_direct:
+            recs.append(
+                f"Default public-IP probe ({ip_info.get('query')}, {cc} / {isp_str.strip()}) goes through proxy, "
+                f"but www.sciencedirect.com TCP 443 is fast ({sd.get('tcp_ms')} ms). "
+                "If publisher domains are already routed DIRECT in v2rayN/Clash and show your university banner, you can proceed directly."
+            )
+        else:
+            recs.append(
+                f"Outbound IP ({ip_info.get('query')}, {cc} / {isp_str.strip()}) looks like an overseas proxy/VPN. "
+                "Add publisher domains (sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com, "
+                "tandfonline.com, taylorfrancis.com, informs.org, doi.org) to DIRECT rules in v2rayN/Clash without turning off your whole proxy."
+            )
     elif ip_info.get("status") != "success":
         recs.append("Could not query public IP; verify campus network portal login or local proxy health.")
 
-    sd = next((x for x in report["hosts"] if x["host"] == "www.sciencedirect.com"), {})
     if not sd.get("ipv4") or not sd.get("tcp_443_ok"):
         recs.append(
             "www.sciencedirect.com DNS/TCP443 check failed! On bare campus network: "

@@ -1,10 +1,11 @@
-"""Thread-safe persistent RunState (.cache/run_state.json) and disk reconciliation."""
+"""Thread-safe & cross-process-safe persistent RunState (.cache/run_state.json)."""
 
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -25,14 +26,101 @@ def _next_utc_midnight_epoch(now_epoch: float | None = None) -> float:
     return tomorrow.timestamp()
 
 
+class _StateFileLock:
+    """Lightweight cross-process advisory file lock using atomic O_CREAT|O_EXCL."""
+
+    def __init__(self, lock_path: Path, timeout: float = 5.0, stale_after: float = 15.0) -> None:
+        self.lock_path = lock_path
+        self.timeout = timeout
+        self.stale_after = stale_after
+        self._acquired = False
+
+    def __enter__(self) -> "_StateFileLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                os.write(fd, f"{os.getpid()}:{time.time():.6f}".encode("ascii"))
+                os.close(fd)
+                self._acquired = True
+                return self
+            except FileExistsError:
+                try:
+                    age = time.time() - self.lock_path.stat().st_mtime
+                    if age > self.stale_after:
+                        self.lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    return self
+                time.sleep(0.02)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._acquired:
+            try:
+                self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._acquired = False
+
+
+def _merge_paper_record(disk_rec: dict[str, Any], mem_rec: dict[str, Any]) -> dict[str, Any]:
+    """Losslessly merge engine download fields and qa-verdict fields by independent timestamps."""
+    disk_dl = float(disk_rec.get("dl_updated_epoch", 0.0) or 0.0)
+    mem_dl = float(mem_rec.get("dl_updated_epoch", 0.0) or 0.0)
+    disk_qa = float(disk_rec.get("qa_updated_epoch", 0.0) or 0.0)
+    mem_qa = float(mem_rec.get("qa_updated_epoch", 0.0) or 0.0)
+
+    # Start from whichever side has the newer download state
+    base = dict(disk_rec if disk_dl > mem_dl else mem_rec)
+    win_dl = max(disk_dl, mem_dl)
+
+    # Overlay whichever side has the newer QA verdict
+    if disk_qa > mem_qa:
+        win_qa = disk_qa
+        qa_src = disk_rec
+    else:
+        win_qa = mem_qa
+        qa_src = mem_rec
+
+    if win_qa > 0.0 and win_qa >= win_dl:
+        qa_status = qa_src.get("qa_status", "pending")
+        base["qa_status"] = qa_status
+        base["qa_updated_epoch"] = win_qa
+        if qa_status == "failed":
+            base["status"] = "qa_failed"
+            base["path"] = ""
+            base["sha256"] = ""
+            if qa_src.get("last_error"):
+                base["last_error"] = qa_src["last_error"]
+    elif win_dl > win_qa and base.get("status") in {"downloaded", "reused_local"}:
+        # Fresh re-download after an earlier QA verdict resets qa_status to pending
+        base["qa_status"] = "pending"
+        base["qa_updated_epoch"] = win_qa
+
+    base["dl_updated_epoch"] = win_dl
+    return base
+
+
 class RunState:
-    """Persistent, thread-safe state machine for per-paper and per-channel progress."""
+    """Persistent, thread-safe & cross-process-safe state machine for per-paper and per-channel progress."""
 
     def __init__(self, workspace: Path, data: dict[str, Any]) -> None:
         self.workspace = workspace
         self.state_path = workspace / ".cache" / "run_state.json"
+        self.lock_path = workspace / ".cache" / "run_state.lock"
         self._lock = threading.RLock()
+        self._last_ts = 0.0
         self._data = data
+
+    def _tick(self) -> float:
+        now = time.time()
+        if now <= self._last_ts:
+            now = self._last_ts + 0.0001
+        self._last_ts = now
+        return now
 
     @classmethod
     def load_or_init(cls, workspace: Path, papers: list[dict[str, Any]]) -> "RunState":
@@ -63,6 +151,8 @@ class RunState:
                     "qa_status": "pending",
                     "attempts": 0,
                     "last_error": "",
+                    "dl_updated_epoch": 0.0,
+                    "qa_updated_epoch": 0.0,
                 }
         inst = cls(workspace, data)
         inst.save()
@@ -70,8 +160,33 @@ class RunState:
 
     def save(self) -> None:
         with self._lock:
-            self._data["updated_at_utc"] = _utc_iso()
-            campus_dl.write_json(self._data, self.state_path)
+            with _StateFileLock(self.lock_path):
+                if self.state_path.exists():
+                    try:
+                        disk = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        disk = {}
+                    disk_papers = disk.get("papers") or {}
+                    mem_papers = self._data.setdefault("papers", {})
+                    for k in set(disk_papers.keys()) | set(mem_papers.keys()):
+                        if k in disk_papers and k in mem_papers:
+                            mem_papers[k] = _merge_paper_record(disk_papers[k], mem_papers[k])
+                        elif k in disk_papers:
+                            mem_papers[k] = disk_papers[k]
+
+                    disk_chs = disk.get("channels") or {}
+                    mem_chs = self._data.setdefault("channels", {})
+                    for cname in set(disk_chs.keys()) | set(mem_chs.keys()):
+                        if cname in disk_chs and cname in mem_chs:
+                            d_ts = float(disk_chs[cname].get("updated_epoch", 0.0) or 0.0)
+                            m_ts = float(mem_chs[cname].get("updated_epoch", 0.0) or 0.0)
+                            if d_ts > m_ts:
+                                mem_chs[cname] = disk_chs[cname]
+                        elif cname in disk_chs:
+                            mem_chs[cname] = disk_chs[cname]
+
+                self._data["updated_at_utc"] = _utc_iso()
+                campus_dl.write_json(self._data, self.state_path)
 
     def set_engine_status(self, status: str) -> None:
         with self._lock:
@@ -120,6 +235,7 @@ class RunState:
             rec["qa_status"] = "pending"
             rec["attempts"] = int(rec.get("attempts", 0)) + 1
             rec["last_error"] = ""
+            rec["dl_updated_epoch"] = self._tick()
             self.save()
 
     def mark_failed(self, index: int, error: str) -> None:
@@ -129,6 +245,7 @@ class RunState:
             rec["last_error"] = error
             if rec.get("status") not in {"downloaded", "reused_local"}:
                 rec["status"] = "pending"
+            rec["dl_updated_epoch"] = self._tick()
             self.save()
 
     def mark_unavailable(self, index: int, reason: str) -> None:
@@ -136,6 +253,7 @@ class RunState:
             rec = self._data["papers"].setdefault(str(index), {})
             rec["status"] = "unavailable"
             rec["last_error"] = reason
+            rec["dl_updated_epoch"] = self._tick()
             self.save()
 
     def mark_qa_result(self, index: int, passed: bool, reason: str = "") -> None:
@@ -149,6 +267,7 @@ class RunState:
                 rec["path"] = ""
                 rec["sha256"] = ""
                 rec["last_error"] = reason or "qa_rejected"
+            rec["qa_updated_epoch"] = self._tick()
             self.save()
 
     def reroute_paper(self, index: int, new_channel: str, reason: str = "") -> None:
@@ -159,6 +278,7 @@ class RunState:
                 rec["last_error"] = reason
             if rec.get("status") not in {"downloaded", "reused_local"}:
                 rec["status"] = "pending"
+            rec["dl_updated_epoch"] = self._tick()
             self.save()
 
     def set_channel_ready(self, channel: str) -> None:
@@ -167,6 +287,7 @@ class RunState:
                 "status": "ready",
                 "cooling_until_epoch": 0.0,
                 "last_reason": "",
+                "updated_epoch": self._tick(),
             }
             self.save()
 
@@ -185,6 +306,7 @@ class RunState:
                 "cooling_until_epoch": until,
                 "resume_after_utc": _utc_iso(until),
                 "last_reason": reason,
+                "updated_epoch": self._tick(),
             }
             self.save()
             return until
@@ -202,6 +324,7 @@ class RunState:
                 "cooling_until_epoch": until,
                 "resume_after_utc": _utc_iso(until),
                 "last_reason": reason,
+                "updated_epoch": self._tick(),
             }
             self.save()
             return until
@@ -213,6 +336,7 @@ class RunState:
                 "cooling_until_epoch": 0.0,
                 "last_reason": reason,
                 "tab_url": tab_url,
+                "updated_epoch": self._tick(),
             }
             self.save()
 
@@ -222,6 +346,7 @@ class RunState:
                 "status": "unsubscribed",
                 "cooling_until_epoch": 0.0,
                 "last_reason": reason,
+                "updated_epoch": self._tick(),
             }
             self.save()
 
@@ -277,6 +402,8 @@ class RunState:
                         "qa_status": "pending",
                         "attempts": 0,
                         "last_error": "",
+                        "dl_updated_epoch": 0.0,
+                        "qa_updated_epoch": 0.0,
                     },
                 )
                 dest = workspace / p["folder"] / p["filename"]
@@ -287,12 +414,14 @@ class RunState:
                     rec["status"] = "downloaded"
                     rec["path"] = f"{p['folder']}/{p['filename']}"
                     rec["sha256"] = hashlib.sha256(data).hexdigest()
+                    rec["dl_updated_epoch"] = self._tick()
                     adopted += 1
                 elif not exists and rec.get("status") in {"downloaded", "reused_local"}:
                     rec["status"] = "pending"
                     rec["path"] = ""
                     rec["sha256"] = ""
                     rec["qa_status"] = "pending"
+                    rec["dl_updated_epoch"] = self._tick()
                     requeued += 1
             self.save()
         return {"adopted_from_disk": adopted, "requeued_missing": requeued}

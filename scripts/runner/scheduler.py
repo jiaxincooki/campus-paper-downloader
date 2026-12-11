@@ -25,6 +25,29 @@ def _utc_now() -> str:
     return dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def resume_signal_path(workspace: Path) -> Path:
+    return workspace / ".cache" / "resume_signal.json"
+
+
+def write_resume_signal(workspace: Path, note: str = "") -> Path:
+    p = resume_signal_path(workspace)
+    campus_dl.write_json({"timestamp_utc": _utc_now(), "note": note}, p)
+    return p
+
+
+def has_resume_signal(workspace: Path) -> bool:
+    return resume_signal_path(workspace).exists()
+
+
+def clear_resume_signal(workspace: Path) -> None:
+    p = resume_signal_path(workspace)
+    if p.exists():
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
 class DualTrackScheduler:
     """Runs pure-HTTP channels concurrently with single-owner Chrome CDP channels + cooldown rotation."""
 
@@ -39,6 +62,7 @@ class DualTrackScheduler:
         allowed_channels: set[str] | None = None,
         no_wait: bool = False,
         interactive: bool = False,
+        keep_alive_on_block: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
         prompt_fn: Callable[[str], str] = input,
     ) -> None:
@@ -51,6 +75,7 @@ class DualTrackScheduler:
         self.allowed_channels = allowed_channels
         self.no_wait = no_wait
         self.interactive = interactive
+        self.keep_alive_on_block = keep_alive_on_block
         self.sleep_fn = sleep_fn
         self.prompt_fn = prompt_fn
         self.blocked_path = workspace / ".cache" / "blocked.json"
@@ -186,16 +211,36 @@ class DualTrackScheduler:
                     if stop_kind == "blocked_human":
                         reason = str(res.get("reason") or "human_verification_required")
                         tab_url = str(res.get("tab_url") or "")
+                        clear_resume_signal(self.workspace)
                         self._write_blocked(ready_channel, reason, tab_url)
                         self.emitter.flush_tail()
                         if self.interactive:
                             print(
                                 f"\a\n[HUMAN ACTION REQUIRED] channel={ready_channel} reason={reason}\n"
-                                f"Chrome tab brought to front ({tab_url}). Complete verification then press Enter..."
+                                f"Chrome tab brought to front ({tab_url}). Complete verification then press Enter...",
+                                flush=True,
                             )
                             self.prompt_fn("Press Enter to resume (or Ctrl+C to pause): ")
                             self._clear_blocked()
                             self.state.set_channel_ready(ready_channel)
+                            continue
+                        if self.keep_alive_on_block:
+                            self.state.set_engine_status("blocked_human")
+                            print(
+                                f"[BLOCKED_HUMAN] channel={ready_channel} reason={reason} tab={tab_url} "
+                                f"(keeping CDP connection alive; run `campus_dl.py resume --workspace ...` after verifying)",
+                                flush=True,
+                            )
+                            while not has_resume_signal(self.workspace):
+                                if has_qa_stop_signal(self.workspace):
+                                    self.emitter.flush_tail()
+                                    self.state.set_engine_status("qa_early_stop")
+                                    return EXIT_QA_EARLY_STOP
+                                self.sleep_fn(2.0)
+                            clear_resume_signal(self.workspace)
+                            self._clear_blocked()
+                            self.state.set_channel_ready(ready_channel)
+                            self.state.set_engine_status("running")
                             continue
                         self.state.set_engine_status("blocked_human")
                         return EXIT_BLOCKED_HUMAN
@@ -212,6 +257,9 @@ class DualTrackScheduler:
                             )
                             http_thread.start()
                     continue
+
+                # Flush any buffered tail papers (<10) immediately BEFORE pausing or entering cooling sleep!
+                self.emitter.flush_tail()
 
                 # No browser channel is currently ready: check cooling vs UTC-midnight vs blocked
                 wake = self.state.next_cooling_wake_epoch(channels=browser_candidates, include_utc_paused=False)
@@ -230,14 +278,16 @@ class DualTrackScheduler:
                     self.state.set_engine_status("cooling")
                     return EXIT_COOLING_OR_QUOTA
 
-                # Auto-countdown in 2-second slices so QA early-stop still preempts promptly
-                while time.time() < wake:
+                # Auto-countdown in 2-second slices so QA early-stop or manual unpause preempts promptly
+                self.state.set_engine_status("cooling")
+                while time.time() < wake and not any(self.state.channel_is_ready(ch) for ch in browser_candidates):
                     if has_qa_stop_signal(self.workspace):
                         self.emitter.flush_tail()
                         self.state.set_engine_status("qa_early_stop")
                         return EXIT_QA_EARLY_STOP
                     remaining = max(0.0, wake - time.time())
                     self.sleep_fn(min(2.0, remaining))
+                self.state.set_engine_status("running")
         finally:
             if http_thread.is_alive():
                 http_thread.join(timeout=10.0)

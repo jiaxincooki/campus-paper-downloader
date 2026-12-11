@@ -115,3 +115,26 @@ def test_utc_midnight_pause_blocks_channel_until_next_utc_day(tmp_path: Path):
     assert st.get_channel_state("elsevier")["status"] == "paused_until_utc_midnight"
     # Next UTC midnight is 2026-12-13T00:00:00Z = 1797120000
     assert st.channel_is_ready("elsevier", now=1797120001.0)
+
+
+def test_run_state_concurrent_save_preserves_qa_verdict_and_engine_updates(tmp_path: Path):
+    """Simulate engine (Proc A) and qa-verdict (Proc B) writing run_state.json concurrently."""
+    papers = _sample_papers()
+    proc_engine = RunState.load_or_init(tmp_path, papers)
+    proc_engine.mark_downloaded(1, "elsevier", "EJOR/p1.pdf", "sha_1", 10, "ok")
+    proc_engine.mark_downloaded(2, "ieee", "TASE/p2.pdf", "sha_2", 12, "ok")
+
+    # Proc B loads state and applies QA verdicts (#1 passed, #2 failed/quarantined)
+    proc_qa = RunState.load_or_init(tmp_path, papers)
+    proc_qa.mark_qa_result(1, passed=True)
+    proc_qa.mark_qa_result(2, passed=False, reason="wrong_article")
+
+    # Proc A (with stale in-memory view of #1 & #2) now downloads #3 and saves
+    proc_engine.mark_downloaded(3, "tf", "IJPR/p3.pdf", "sha_3", 15, "ok")
+
+    final = RunState.load_or_init(tmp_path, papers)
+    assert final.get_paper_state(1)["qa_status"] == "passed"
+    assert final.get_paper_state(2)["status"] == "qa_failed"
+    assert final.get_paper_state(2)["qa_status"] == "failed"
+    assert final.get_paper_state(3)["status"] == "downloaded"
+

@@ -203,5 +203,24 @@ def test_v16_subcommands_remain_registered():
     assert r.returncode == 0
     for cmd in ("diagnose", "parse", "resolve-pii", "resolve-ieee", "serve", "audit", "report", "annotate-docx"):
         assert cmd in r.stdout
-    for cmd in ("prepare-manifest", "engine", "qa-next", "qa-verdict"):
+    for cmd in ("prepare-manifest", "engine", "qa-next", "qa-verdict", "resume", "launch-chrome"):
         assert cmd in r.stdout
+
+
+def test_qa_next_surfaces_blocked_human_and_resume_subcommand_writes_signal(tmp_path: Path):
+    cache = tmp_path / ".cache"
+    cache.mkdir(parents=True)
+    (cache / "blocked.json").write_text(
+        json.dumps({"channel": "cnki", "reason": "cnki_puzzle_captcha"}),
+        encoding="utf-8",
+    )
+    r_next = _run_cli("qa-next", "--workspace", str(tmp_path))
+    assert r_next.returncode == 0, r_next.stderr
+    data = json.loads(r_next.stdout)
+    assert data["blocked"]["channel"] == "cnki"
+
+    r_res = _run_cli("resume", "--workspace", str(tmp_path), "--note", "captcha_done")
+    assert r_res.returncode == 0, r_res.stderr
+    sig = json.loads((cache / "resume_signal.json").read_text(encoding="utf-8"))
+    assert sig["note"] == "captcha_done"
+

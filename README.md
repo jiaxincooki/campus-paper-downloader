@@ -35,9 +35,10 @@ campus-paper-downloader/
 ### 独立终端一键直跑（无需打开 AI 客户端也可直接复用）
 
 ```powershell
-# 1. 开启 Chrome 远程调试（二选一）：
-#    - Chrome 136+：地址栏打开 chrome://inspect/#remote-debugging 勾选开启
-#    - 通用方式：chrome.exe --remote-debugging-port=9222
+# 1. 启动零弹窗专用 Chrome 窗口（推荐！与你日常主 Chrome 互不冲突，彻底告别 Chrome 136+ “允许远程调试”弹窗）：
+uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
+  python "D:\Dev\Workspace\campus-paper-downloader\scripts\campus_dl.py" launch-chrome
+# （如果不单独开窗口，也可以在主 Chrome 打开 chrome://inspect/#remote-debugging 勾选开启，引擎启动时加 --keep-alive-on-block 全程最多只点 1 次允许）
 
 # 2. 在任务文件夹执行一条命令从头跑到尾（--interactive 遇验证码会弹前台并等你按回车继续）：
 uv run --project "D:\Dev\Workspace\campus-paper-downloader" `

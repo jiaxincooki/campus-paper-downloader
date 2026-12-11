@@ -41,26 +41,34 @@ document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/E
        [--local-library "<EXISTING_LAB_LIBRARY_DIR>"]
      ```
 2. **Stage 2 — Launch Dual-Track Python Engine + Persistent `flash` 10-Paper QA Subagent in Parallel**
+   - **Zero-Popup Browser Connection Rule (CRITICAL — prevents repeated Chrome 136+ "Allow remote debugging?" popups)**:
+     - **DO NOT call `chrome-devtools` MCP tools** (like `list_pages` / `new_page`) when running the v2.0 `engine` — Chrome 136+ `chrome://inspect/#remote-debugging` prompts once per separate WebSocket client, so mixing MCP and `engine` causes extra unnecessary popups!
+     - **Best (0 popups forever)**: Run `campus_dl.py launch-chrome` once (opens an isolated Chrome on port `9223` with a non-default `--user-data-dir`, running cleanly beside the user's main Chrome with **zero** remote-debugging prompts on every connect/reconnect). `discover_cdp_endpoint()` automatically prefers port `9223` / `9222` before falling back to Chrome 136+ `DevToolsActivePort`.
+     - **If using main Chrome 136+ toggle**: Pass `--keep-alive-on-block` to `engine` so the single approved CDP connection stays alive across Cloudflare/CNKI verifications (resume via `campus_dl.py resume --workspace <WORKSPACE>` with zero reconnect popups!).
    - Start the deterministic Python engine (`campus_dl.py engine`) in background:
      ```powershell
      uv run --project "<SKILL_DIR>" python -u "<SKILL_DIR>/scripts/campus_dl.py" engine `
        --manifest "<WORKSPACE>/.cache/manifest.json" `
        --workspace "<WORKSPACE>" `
-       --batch-size 10
+       --batch-size 10 `
+       --keep-alive-on-block
      ```
      - **Why this beats turn-by-turn MCP scripting**: Connects directly to the user's
-       real desktop Chrome via Playwright CDP (auto-discovers `127.0.0.1:9222` AND
-       Chrome 136+ `DevToolsActivePort`, **never downloads Chromium**), transfers
+       real desktop Chrome via Playwright CDP (auto-discovers zero-popup port `9223` / `9222`
+       first, then Chrome 136+ `DevToolsActivePort`, **never downloads Chromium**), transfers
        Elsevier 25-PII ZIPs & PDFs over CDP WebSocket in 3 MiB slices (**eliminating
        Chrome 142+ LNA prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**),
        runs pure-HTTP channels (`springer`, `cn_oa`, `openalex_oa`) in parallel with
        single-owner Chrome channels (`tf`, `wiley`, `sage`, `elsevier`, `ieee`, `informs`,
-       `cnki`), rotates automatically around 18-minute cooldowns, and emits an atomic
+       `cnki`), rotates automatically around 18-minute cooldowns (flushing any <10 tail QA
+       batch immediately BEFORE entering cooldown sleep), uses cross-process locked state
+       merging so concurrent `qa-verdict` writes are never overwritten, and emits an atomic
        QA batch packet `.cache/qa_batches/batch_NNN.json` every **10 landed PDFs**
        (pre-rendering Page-1 PNG thumbnails via PyMuPDF for any scanned/low-text/borderline file).
    - **Immediately in the same turn**, spawn 1 persistent `self` subagent with
      `Model: "flash"` (`Role: "Streaming 10-Paper PDF QA Auditor"`):
      - Loop: run `uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" qa-next --workspace "<WORKSPACE>"`.
+     - If `blocked` is non-null in `qa-next` output (engine paused in `--keep-alive-on-block` mode waiting for human CAPTCHA/login): immediately notify the coordinator via `send_message` so the user can click once in Chrome and the coordinator can run `campus_dl.py resume --workspace "<WORKSPACE>"`.
      - When `status == "ready"`: audit all items in the 10-paper batch (verify title,
        authors—strict Page-1 author match for Chinese PDFs, page count, `duplicate_of_index == null`;
        visually inspect `thumbnail_path` via `read_file` whenever `needs_visual == true`),
@@ -456,6 +464,11 @@ stdout:
   SHA-256 duplicate flags, and PyMuPDF Page-1 PNG thumbnails for scanned/borderline PDFs).
 - `qa-verdict`: Records per-batch QA sign-off, atomically quarantines failed PDFs into
   `.cache/quarantine/`, and raises `.cache/qa_stop_signal.json` when >= 2 files fail in a batch.
+- `resume`: Writes `.cache/resume_signal.json` to wake a `--keep-alive-on-block` engine in-place
+  after the user finishes human verification in Chrome (reusing the same CDP connection with zero reconnect popups).
+- `launch-chrome`: Opens a dedicated Chrome window on port `9223` with a non-default `--user-data-dir`
+  (`%LOCALAPPDATA%\CampusPaperChrome`), coexisting cleanly with the user's main Chrome and achieving
+  **zero** Chrome 136+ "Allow remote debugging?" prompts forever.
 - `diagnose`: Checks outbound IP/ISP, proxy settings, publisher DNS (IPv4/IPv6),
   and TCP 443 connectivity; flags both proxy-hijack and bare-campus DNS/QUIC
   issues in seconds.
