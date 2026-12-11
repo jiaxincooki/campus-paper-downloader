@@ -38,6 +38,7 @@ from .credentials import load_tdm_credentials, save_tdm_credentials, tdm_status_
 from .discover import JOURNAL_PRESETS, discover_papers
 from .http_channels import (
     ChineseOAPortalChannel,
+    DirectOAChannel,
     ElsevierTDMChannel,
     OpenAlexOAChannel,
     SpringerDirectChannel,
@@ -336,6 +337,13 @@ def cmd_engine(args: argparse.Namespace) -> None:
                 emitter=emitter,
                 stop_event=stop_event,
             ).run(items)
+        if channel == "direct_oa":
+            return DirectOAChannel(
+                workspace=ws,
+                state=state,
+                emitter=emitter,
+                stop_event=stop_event,
+            ).run(items)
         if channel == "openalex_oa":
             return OpenAlexOAChannel(
                 workspace=ws,
@@ -392,6 +400,14 @@ def cmd_engine(args: argparse.Namespace) -> None:
         if browser_client is not None:
             browser_client.reset_tab_to_origin(channel)
 
+    def _on_browser_detach() -> None:
+        nonlocal browser_client
+        if browser_client is not None:
+            try:
+                browser_client.close()
+            finally:
+                browser_client = None
+
     exit_code = EXIT_OK
     try:
         scheduler = DualTrackScheduler(
@@ -407,6 +423,7 @@ def cmd_engine(args: argparse.Namespace) -> None:
             keep_alive_on_block=getattr(args, "keep_alive_on_block", False),
             stop_event=stop_event,
             on_resume_channel=_on_resume,
+            on_browser_detach=_on_browser_detach,
         )
         exit_code = scheduler.run()
     finally:

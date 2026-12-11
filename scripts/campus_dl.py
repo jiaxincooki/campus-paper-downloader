@@ -795,12 +795,54 @@ class PDFVerifier:
                     phrase_hit = True
                     break
 
-        ok = (
+        # v3.2 P0-1 Page-1 title-zone gate: prevent a same-author follow-up paper that cites the target
+        # title verbatim inside Page 2-3 Related Work (or shares unordered keywords across a different title)
+        # from falsely passing!
+        p1_raw = fold_ascii(page1_text or "")
+        p1_zone = p1_raw[:1200]
+        p1_gate_ok = True
+        p1_detail = ""
+        if len(p1_zone.strip()) >= 80 and len(kws) >= 3:
+            p1_matched = sum(1 for k in kws if k in p1_zone)
+            p1_ratio = p1_matched / len(kws)
+            p1_compact = re.sub(r"[^a-z0-9]+", " ", p1_zone)
+            p1_phrase = False
+            if len(title_words) >= 4:
+                for i in range(len(title_words) - 3):
+                    if " ".join(title_words[i : i + 4]) in p1_compact:
+                        p1_phrase = True
+                        break
+            # Isolate the Page-1 header (before Abstract / Introduction) and check ordered adjacent bigrams
+            # so a sibling paper (e.g. "... Arc Selection ... in Column Generation" vs "... Column Selection
+            # for Column Generation") fails cleanly even when every unigram happens to appear on Page 1.
+            p1_head_src = p1_zone
+            m_cut = re.search(r"\b(?:abstract|1\.?\s+introduction|keywords)\b", p1_zone[40:])
+            if m_cut:
+                p1_head_src = p1_zone[: 40 + m_cut.start()]
+            p1_head_compact = re.sub(r"[^a-z0-9]+", " ", p1_head_src).strip()
+            p1_bg_ok = True
+            bg_detail = ""
+            if len(title_words) >= 4 and len(p1_head_compact) >= 40:
+                bigrams = list(zip(title_words, title_words[1:]))
+                p1_padded = f" {p1_head_compact} "
+                matched_bg = sum(
+                    1
+                    for w1, w2 in bigrams
+                    if f" {w1} {w2} " in p1_padded or f" {w1}{w2} " in p1_padded
+                )
+                bg_ratio = matched_bg / len(bigrams)
+                p1_bg_ok = bg_ratio >= 0.60
+                bg_detail = f",p1_bg={matched_bg}/{len(bigrams)}"
+            # Require strong Page-1 top match; reject if the title only appeared in Page 2-3 citations!
+            p1_gate_ok = p1_bg_ok and ((p1_ratio >= 0.70) or (p1_ratio >= 0.55 and p1_phrase))
+            p1_detail = f",p1_kw={p1_matched}/{len(kws)}{bg_detail}"
+
+        ok = p1_gate_ok and (
             (kw_ratio >= 0.60 and (not surnames or matched_auth > 0))
             or (kw_ratio >= 0.90 and len(kws) >= 5 and phrase_hit)
         )
         score = auth_ratio * 2.0 + kw_ratio * 3.0
-        detail = f"kw={matched_kw}/{len(kws)},auth={matched_auth}/{len(surnames)}"
+        detail = f"kw={matched_kw}/{len(kws)}{p1_detail},auth={matched_auth}/{len(surnames)}"
         return ok, score, detail
 
     @classmethod

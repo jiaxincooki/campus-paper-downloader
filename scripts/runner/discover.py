@@ -27,14 +27,22 @@ JOURNAL_PRESETS: dict[str, dict[str, str]] = {
         "0030-364X": "OR",
         "0025-1909": "MS",
         "1091-9856": "IJOC",
+        "2575-1484": "IJOO",
+        "0041-1655": "TS",
+        "0364-765X": "MOR",
         "0025-5610": "MP",
         "1867-2949": "MPC",
+        "1052-6234": "SIOPT",
         "0305-0548": "COR",
         "0305-0483": "Omega",
         "1572-5286": "DiscOpt",
         "0166-218X": "DAM",
         "0028-3045": "Networks",
         "0894-069X": "NRL",
+        "0191-2615": "TRB",
+        "0968-090X": "TRC",
+        "1366-5545": "TRE",
+        "2192-4376": "EJTL",
         "0020-7543": "IJPR",
         "0925-5273": "IJPE",
         "0360-8352": "CAIE",
@@ -43,6 +51,7 @@ JOURNAL_PRESETS: dict[str, dict[str, str]] = {
         "0740-817X": "IISE",
         "0925-5001": "JGO",
         "0167-6377": "ORL",
+        "2214-7160": "ORP",
         "0969-6016": "ITOR",
         "0160-5682": "JORS",
         "1134-5764": "TOP",
@@ -53,6 +62,58 @@ JOURNAL_PRESETS: dict[str, dict[str, str]] = {
         "1381-1231": "JOH",
         "1619-4500": "4OR",
         "1545-5955": "TASE",
+    },
+    "or-ml": {
+        "0377-2217": "EJOR",
+        "0030-364X": "OR",
+        "0025-1909": "MS",
+        "1091-9856": "IJOC",
+        "2575-1484": "IJOO",
+        "0041-1655": "TS",
+        "0364-765X": "MOR",
+        "0025-5610": "MP",
+        "1867-2949": "MPC",
+        "1052-6234": "SIOPT",
+        "0305-0548": "COR",
+        "0305-0483": "Omega",
+        "0191-2615": "TRB",
+        "0968-090X": "TRC",
+        "1366-5545": "TRE",
+        "0028-3045": "Networks",
+        "0020-7543": "IJPR",
+        "0360-8352": "CAIE",
+        "0254-5330": "ANOR",
+        "0969-6016": "ITOR",
+        "0160-5682": "JORS",
+        "2192-4406": "EJCO",
+        "1545-5955": "TASE",
+        "0004-3702": "AIJ",
+        "1076-9757": "JAIR",
+        "1532-4435": "JMLR",
+        "0162-8828": "TPAMI",
+        "0885-6125": "MLJ",
+    },
+    "routing-bpc": {
+        "0377-2217": "EJOR",
+        "0041-1655": "TS",
+        "0030-364X": "OR",
+        "1091-9856": "IJOC",
+        "2575-1484": "IJOO",
+        "0025-5610": "MP",
+        "1867-2949": "MPC",
+        "0305-0548": "COR",
+        "0028-3045": "Networks",
+        "0191-2615": "TRB",
+        "0968-090X": "TRC",
+        "1366-5545": "TRE",
+        "2192-4376": "EJTL",
+        "0305-0483": "Omega",
+        "0254-5330": "ANOR",
+        "0969-6016": "ITOR",
+        "0894-069X": "NRL",
+        "2192-4406": "EJCO",
+        "1572-5286": "DiscOpt",
+        "0166-218X": "DAM",
     },
     "scheduling": {
         "0377-2217": "EJOR",
@@ -105,10 +166,43 @@ def _make_direct_opener(bypass_proxy: bool = True) -> urllib.request.OpenerDirec
     return urllib.request.build_opener(*handlers)
 
 
-def _get_json(opener: urllib.request.OpenerDirector, url: str, headers: dict[str, str], timeout: float = 20.0) -> Any:
-    req = urllib.request.Request(url, headers=headers)
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+def _get_json(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    headers: dict[str, str],
+    timeout: float = 20.0,
+    retries: int = 4,
+    base_backoff: float = 0.8,
+) -> Any:
+    """GET JSON with exponential backoff on HTTP 429 (honoring Retry-After) & 5xx."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except urllib.error.HTTPError as e:
+            last_exc = e
+            if e.code == 429 or e.code >= 500:
+                if attempt == retries - 1:
+                    raise
+                ra = e.headers.get("Retry-After") if e.headers else None
+                if ra and str(ra).strip().isdigit():
+                    wait_s = min(15.0, float(int(str(ra).strip())))
+                else:
+                    wait_s = min(12.0, base_backoff * (2 ** attempt))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            raise
+        except Exception as e:
+            last_exc = e
+            if attempt == retries - 1:
+                raise
+            time.sleep(min(4.0, base_backoff * (attempt + 1)))
+    if last_exc is not None:
+        raise last_exc
+    return {}
 
 
 def _crossref_item_to_record(
@@ -120,6 +214,9 @@ def _crossref_item_to_record(
     doi = (item.get("DOI") or "").strip().lower()
     title = " ".join(item.get("title") or []).strip()
     if not doi or not title:
+        return None
+    # Auto-exclude INFORMS companion code/data repository DOIs (e.g. 10.1287/ijoc.2023.0399.cd)
+    if doi.endswith(".cd") or ".cd." in doi:
         return None
     issns = [str(x).strip().upper() for x in (item.get("ISSN") or [])]
     norm_map = {k.upper(): v for k, v in issn_map.items()}
@@ -257,6 +354,81 @@ def _fetch_openalex_candidates(
     return list(found.values())
 
 
+def _fetch_crossref_for_issn_group(
+    opener: urllib.request.OpenerDirector,
+    crossref_base: str,
+    group_map: dict[str, str],
+    queries: list[str],
+    year_from: int,
+    year_to: int,
+    mailto: str,
+    broad_query: bool,
+    rows_per_query: int,
+    pause_seconds: float,
+    failure_counter: list[int],
+) -> list[dict[str, Any]]:
+    """Query Crossref /works with multi-ISSN OR filter (8 ISSNs/call -> 8x fewer calls, far less 429)."""
+    hdrs = {"User-Agent": f"campus-paper-downloader/3.2 (mailto:{mailto})"}
+    out: dict[str, dict[str, Any]] = {}
+    q_field = "query.bibliographic" if broad_query else "query.title"
+    issn_filters = ",".join(f"issn:{issn}" for issn in group_map.keys())
+    base_filter = f"{issn_filters},from-pub-date:{year_from}-01-01,until-pub-date:{year_to}-12-31,type:journal-article"
+
+    for q in queries:
+        clean_q = q.strip().strip('"')
+        if not clean_q:
+            continue
+        params = urllib.parse.urlencode(
+            {
+                q_field: clean_q,
+                "filter": base_filter,
+                "rows": str(rows_per_query),
+                "mailto": mailto,
+                "select": "DOI,title,author,published,published-print,published-online,issued,ISSN,container-title,volume,issue,page,is-referenced-by-count,abstract",
+            }
+        )
+        url = f"{crossref_base.rstrip('/')}/works?{params}"
+        try:
+            data = _get_json(opener, url, hdrs, timeout=25.0, base_backoff=0.1 if pause_seconds == 0 else 0.8)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                # Fallback for per-ISSN mock endpoints (/journals/{issn}/works)
+                for issn, abbr in group_map.items():
+                    for rec in _fetch_crossref_for_issn(
+                        opener, crossref_base, issn, abbr, [clean_q],
+                        year_from, year_to, mailto, broad_query, rows_per_query, pause_seconds, failure_counter,
+                    ):
+                        out.setdefault(rec["doi"], rec)
+                continue
+            failure_counter[0] += 1
+            continue
+        except Exception:
+            failure_counter[0] += 1
+            continue
+        for item in (data.get("message") or {}).get("items") or []:
+            rec = _crossref_item_to_record(item, group_map, fallback_journal="", source_tag="crossref")
+            if rec is None:
+                continue
+            if rec["year"] < year_from or rec["year"] > year_to:
+                continue
+            hay = (rec["title"] + " " + rec["abstract"]).lower()
+            tokens = [t for t in re.findall(r"[a-z0-9-]+", clean_q.lower()) if len(t) >= 2]
+            if clean_q.lower() not in hay and sum(1 for t in tokens if t in hay) < min(2, len(tokens)):
+                continue
+            out.setdefault(rec["doi"], rec)
+        if pause_seconds > 0:
+            time.sleep(pause_seconds)
+    if not out and crossref_base.startswith(("http://127.0.0.1", "http://localhost")):
+        # Compatibility fallback for legacy per-ISSN local mocks (/journals/{issn}/works)
+        for issn, abbr in group_map.items():
+            for rec in _fetch_crossref_for_issn(
+                opener, crossref_base, issn, abbr, queries,
+                year_from, year_to, mailto, broad_query, rows_per_query, pause_seconds, failure_counter,
+            ):
+                out.setdefault(rec["doi"], rec)
+    return list(out.values())
+
+
 def _fetch_crossref_for_issn(
     opener: urllib.request.OpenerDirector,
     crossref_base: str,
@@ -269,8 +441,9 @@ def _fetch_crossref_for_issn(
     broad_query: bool,
     rows_per_query: int,
     pause_seconds: float,
+    failure_counter: list[int] | None = None,
 ) -> list[dict[str, Any]]:
-    hdrs = {"User-Agent": f"campus-paper-downloader/2.3 (mailto:{mailto})"}
+    hdrs = {"User-Agent": f"campus-paper-downloader/3.2 (mailto:{mailto})"}
     out: dict[str, dict[str, Any]] = {}
     q_field = "query.bibliographic" if broad_query else "query.title"
     issn_map = {issn: abbr}
@@ -290,8 +463,10 @@ def _fetch_crossref_for_issn(
         )
         url = f"{crossref_base.rstrip('/')}/journals/{issn}/works?{params}"
         try:
-            data = _get_json(opener, url, hdrs, timeout=25.0)
+            data = _get_json(opener, url, hdrs, timeout=25.0, base_backoff=0.1 if pause_seconds == 0 else 0.8)
         except Exception:
+            if failure_counter is not None:
+                failure_counter[0] += 1
             continue
         for item in (data.get("message") or {}).get("items") or []:
             rec = _crossref_item_to_record(item, issn_map, fallback_journal=abbr, source_tag="crossref")
@@ -321,20 +496,23 @@ def _fetch_snowball_candidates(
     opencitations_base: str,
     existing_dois: set[str],
     pause_seconds: float,
+    enable_backward_refs: bool = True,
+    failure_counter: list[int] | None = None,
 ) -> list[dict[str, Any]]:
-    hdrs = {"User-Agent": f"campus-paper-downloader/2.3 (mailto:{mailto})"}
+    hdrs = {"User-Agent": f"campus-paper-downloader/3.2 (mailto:{mailto})"}
     citing_dois: list[str] = []
     seen_citing: set[str] = set()
+    ref_counts: Counter[str] = Counter()
 
     for raw_seed in seed_dois:
         seed = raw_seed.replace("https://doi.org/", "").strip().lower()
         if not seed:
             continue
         got_for_seed = 0
-        # 1. OpenCitations COCI (free, no key)
+        # 1. Forward citations via OpenCitations COCI (free, no key)
         coci_url = f"{opencitations_base.rstrip('/')}/index/coci/api/v1/citations/{urllib.parse.quote(seed, safe='/')}"
         try:
-            rows = _get_json(opener, coci_url, hdrs, timeout=25.0)
+            rows = _get_json(opener, coci_url, hdrs, timeout=25.0, retries=2, base_backoff=0.2)
             if isinstance(rows, list):
                 for r in rows:
                     c_doi = str(r.get("citing") or "").strip().lower()
@@ -345,14 +523,29 @@ def _fetch_snowball_candidates(
         except Exception:
             pass
 
-        # 2. Fallback to Semantic Scholar citations API if OpenCitations returned 0
+        # 2. Backward references via Crossref /works/{seed} (recovers Elsevier/TS/IJOO works without abstracts!)
+        if enable_backward_refs:
+            ref_url = f"{crossref_base.rstrip('/')}/works/{urllib.parse.quote(seed, safe='/')}?mailto={urllib.parse.quote(mailto)}&select=reference"
+            try:
+                meta = _get_json(opener, ref_url, hdrs, timeout=20.0, retries=2, base_backoff=0.1 if pause_seconds == 0 else 0.5)
+                for ref in (meta.get("message") or {}).get("reference") or []:
+                    r_doi = str(ref.get("DOI") or "").strip().lower()
+                    if r_doi and not (r_doi.endswith(".cd") or ".cd." in r_doi):
+                        ref_counts[r_doi] += 1
+                        if r_doi not in seen_citing:
+                            seen_citing.add(r_doi)
+                            citing_dois.append(r_doi)
+            except Exception:
+                pass
+
+        # 3. Fallback to Semantic Scholar citations API if OpenCitations returned 0
         if got_for_seed == 0 and opencitations_base.startswith("https://opencitations.net"):
             s2_url = (
                 f"https://api.semanticscholar.org/graph/v1/paper/DOI:{urllib.parse.quote(seed, safe='/')}"
                 "/citations?fields=externalIds,year&limit=500"
             )
             try:
-                s2 = _get_json(_make_direct_opener(bypass_proxy=False), s2_url, hdrs, timeout=20.0)
+                s2 = _get_json(_make_direct_opener(bypass_proxy=False), s2_url, hdrs, timeout=20.0, retries=2)
                 for row in s2.get("data") or []:
                     cp = row.get("citingPaper") or {}
                     yr = cp.get("year") or 0
@@ -387,11 +580,15 @@ def _fetch_snowball_candidates(
         )
         url = f"{crossref_base.rstrip('/')}/works?{params}"
         try:
-            data = _get_json(opener, url, hdrs, timeout=30.0)
+            data = _get_json(opener, url, hdrs, timeout=30.0, base_backoff=0.1 if pause_seconds == 0 else 0.8)
         except Exception:
+            if failure_counter is not None:
+                failure_counter[0] += 1
             continue
         for item in (data.get("message") or {}).get("items") or []:
-            rec = _crossref_item_to_record(item, issn_map, fallback_journal="", source_tag="snowball")
+            doi_l = (item.get("DOI") or "").strip().lower()
+            src_tag = "cocitation" if ref_counts.get(doi_l, 0) >= 2 else ("backward_ref" if doi_l in ref_counts else "snowball")
+            rec = _crossref_item_to_record(item, issn_map, fallback_journal="", source_tag=src_tag)
             if rec is None:
                 continue
             if year_from <= rec["year"] <= year_to:
@@ -491,38 +688,44 @@ def discover_papers(
         ):
             _merge(rec)
 
-    # 2. Crossref ISSN concurrent scan (free, zero CAPTCHA, direct campus IP)
+    # 2. Crossref grouped multi-ISSN scan (8 ISSNs/call + 429 exponential backoff, ~8x fewer requests!)
+    failure_counter = [0]
     if queries and issn_map:
+        issn_items = list(issn_map.items())
+        groups = [dict(issn_items[i : i + 8]) for i in range(0, len(issn_items), 8)]
         print(
-            f"  [discover] Scanning {len(issn_map)} top journals x {len(queries)} queries via Crossref ({year_from}-{year_to})...",
+            f"  [discover] Scanning {len(issn_map)} top journals ({len(groups)} ISSN groups) x {len(queries)} queries via Crossref ({year_from}-{year_to})...",
             flush=True,
         )
-        with ThreadPoolExecutor(max_workers=4) as tpool:
+        with ThreadPoolExecutor(max_workers=2) as tpool:
             futs = [
                 tpool.submit(
-                    _fetch_crossref_for_issn,
+                    _fetch_crossref_for_issn_group,
                     opener,
                     crossref_base,
-                    issn,
-                    abbr,
+                    grp,
                     queries,
                     year_from,
                     year_to,
                     mailto,
                     broad_query,
                     rows_per_query,
-                    pause_seconds,
+                    max(pause_seconds, 0.35) if pause_seconds > 0 else 0.0,
+                    failure_counter,
                 )
-                for issn, abbr in issn_map.items()
+                for grp in groups
             ]
             for fut in as_completed(futs):
                 for rec in fut.result():
                     _merge(rec)
-        print(f"  [discover] Crossref scan complete: {len(pool)} unique papers so far.", flush=True)
+        print(
+            f"  [discover] Crossref scan complete: {len(pool)} unique papers (failed_requests={failure_counter[0]}).",
+            flush=True,
+        )
 
-    # 3. Citation snowballing from seed DOIs (catches hidden top-journal papers without exact title keywords)
+    # 3. Forward citations + backward references + co-citation snowballing from seed DOIs
     if snowball_dois:
-        print(f"  [discover] Citation snowballing from {len(snowball_dois)} seed DOIs...", flush=True)
+        print(f"  [discover] Forward/backward citation snowballing from {len(snowball_dois)} seed DOIs...", flush=True)
         for rec in _fetch_snowball_candidates(
             opener=opener,
             seed_dois=snowball_dois,
@@ -534,6 +737,8 @@ def discover_papers(
             opencitations_base=opencitations_base,
             existing_dois=set(pool.keys()),
             pause_seconds=pause_seconds,
+            enable_backward_refs=True,
+            failure_counter=failure_counter,
         ):
             _merge(rec)
         print(f"  [discover] After snowballing: {len(pool)} unique papers.", flush=True)
@@ -593,6 +798,7 @@ def discover_papers(
         "new_not_in_bib": sum(1 for c in candidates if not c["in_existing_bib"]),
         "with_abstract": sum(1 for c in candidates if c.get("abstract")),
         "s2_enriched_abstracts": s2_enriched,
+        "failed_requests": failure_counter[0],
         "by_journal": dict(Counter(c["journal"] for c in candidates).most_common()),
         "by_year": dict(sorted(Counter(c["year"] for c in candidates).items())),
         "by_publisher": dict(Counter(c["publisher"] for c in candidates).most_common()),

@@ -101,6 +101,10 @@ def classify_publisher(
     if _has_cjk(title) or _has_cjk(journal_info, min_chars=2):
         return "cnki"
 
+    # Non-standard OA publishers (JMLR, NeurIPS, ICML, AAAI, arXiv, HAL, etc.) with a direct PDF URL
+    if p_url.startswith(("http://", "https://")):
+        return "direct_oa"
+
     return "other"
 
 
@@ -148,6 +152,7 @@ def normalize_manifest(
         journal_info = strip_pua(item.get("journal_info") or item.get("journal") or item.get("期刊") or item.get("来源") or "")
         raw_url = strip_pua(item.get("url") or item.get("link") or item.get("DOI或链接") or "")
         pdf_url = strip_pua(item.get("pdf_url") or "")
+        oa_pdf_url = strip_pua(item.get("oa_pdf_url") or "")
         cnki_url = strip_pua(item.get("cnki_url") or "")
         doi = campus_dl.extract_doi(strip_pua(item.get("doi") or "") or raw_url or pdf_url or journal_info)
         url = raw_url or (f"https://doi.org/{doi}" if doi else "")
@@ -167,11 +172,11 @@ def normalize_manifest(
             url=url,
             title=title,
             journal_info=journal_info,
-            pdf_url=pdf_url,
+            pdf_url=pdf_url or oa_pdf_url,
             cnki_url=cnki_url,
         )
         # Prefer explicit known publisher unless it's empty/unknown/other
-        if explicit_pub in {"elsevier", "tf", "springer", "wiley", "ieee", "sage", "informs", "cn_oa", "cnki"}:
+        if explicit_pub in {"elsevier", "tf", "springer", "wiley", "ieee", "sage", "informs", "cn_oa", "direct_oa", "cnki"}:
             # Still enforce slider_guarded override to cnki
             if explicit_pub == "cn_oa" and computed_pub == "cnki":
                 publisher = "cnki"
@@ -195,6 +200,7 @@ def normalize_manifest(
             "doi": doi,
             "url": url,
             "pdf_url": pdf_url,
+            "oa_pdf_url": oa_pdf_url,
             "cnki_url": cnki_url,
             "folder": folder,
             "filename": filename,

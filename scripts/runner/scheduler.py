@@ -65,6 +65,7 @@ class DualTrackScheduler:
         keep_alive_on_block: bool = False,
         stop_event: threading.Event | None = None,
         on_resume_channel: Callable[[str], None] | None = None,
+        on_browser_detach: Callable[[], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         prompt_fn: Callable[[str], str] = input,
     ) -> None:
@@ -80,6 +81,7 @@ class DualTrackScheduler:
         self.keep_alive_on_block = keep_alive_on_block
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.on_resume_channel = on_resume_channel
+        self.on_browser_detach = on_browser_detach
         self.sleep_fn = sleep_fn
         self.prompt_fn = prompt_fn
         self.blocked_path = workspace / ".cache" / "blocked.json"
@@ -273,9 +275,20 @@ class DualTrackScheduler:
                             print(
                                 f"[BLOCKED_HUMAN] channel={ready_channel} reason={reason} tab={tab_url} "
                                 f"(detaching Chrome CDP cleanly so Cloudflare Turnstile passes without spinning; "
-                                f"verify in Chrome then re-run engine)",
+                                f"allowing pure-HTTP track to finish before exiting 42)",
                                 flush=True,
                             )
+                        # Detach Playwright immediately so Chrome's automation banner vanishes right away,
+                        # while letting background pure-HTTP downloads (Springer/DirectOA/Unpaywall/OA) finish!
+                        if self.on_browser_detach is not None:
+                            try:
+                                self.on_browser_detach()
+                            except Exception:
+                                pass
+                        if http_thread.is_alive():
+                            http_thread.join()
+                        self._run_http_track_once(exhausted_indices)
+                        self.emitter.flush_tail()
                         self.state.set_engine_status("blocked_human")
                         return EXIT_BLOCKED_HUMAN
 
@@ -299,8 +312,14 @@ class DualTrackScheduler:
                 if deferred_blocks:
                     last_blk = deferred_blocks[-1]
                     self._write_blocked(last_blk["channel"], last_blk["reason"], last_blk["tab_url"])
+                    if self.on_browser_detach is not None:
+                        try:
+                            self.on_browser_detach()
+                        except Exception:
+                            pass
                     if http_thread.is_alive():
                         http_thread.join()
+                    self._run_http_track_once(exhausted_indices)
                     self.emitter.flush_tail()
                     self.state.set_engine_status("blocked_human")
                     return EXIT_BLOCKED_HUMAN

@@ -1,35 +1,29 @@
 ---
 name: campus-paper-downloader
 description: >-
-  v3.1 compliant campus-network academic literature discovery & batch-downloading skill
+  v3.2 compliant campus-network top-journal discovery & batch PDF downloading
   (Triggers: 下载论文, 批量下载, 下文献, 检索并下载, 找顶刊文献, 补文献, 校园网下载,
-  知网下载, CNKI下载, 文献清单下载, Elsevier/Springer/Wiley/T&F/IEEE批量下载,
-  download papers, batch download PDFs, discover and download top-journal literature).
-  Supports BOTH topic-only mode (`campus_dl.py discover` across 33+ top OR/IE journal ISSNs
-  + citation snowballing + `.bib` dedup + parallel `flash` semantic screening) AND any input
-  document (.docx/.csv/.xlsx/.pdf/text), plus 10-second pre-flight `warmup`, optional official
-  Elsevier/Wiley TDM pure-HTTP channels, Playwright CDP dual-track `engine` (zero-duplicate
-  `expect_page` tabs, 3 MiB chunked transfer, Hungarian optimal ZIP matching, Cloudflare
-  Turnstile auto-detach, 4-source legal OA waterfall), and persistent `flash` 10-paper
-  streaming QA (`qa-next` / `qa-verdict`). 100% backward-compatible with v1.6 `serve` mode.
+  知网下载, CNKI, 文献清单下载, download papers, batch download PDFs, discover literature).
+  Supports topic-only discovery (OR/IE, OR+ML, Routing/BPC presets + snowball), any input
+  list, DirectOA + 6-source Unpaywall/OA waterfall, CDP dual-track engine, and 10-paper flash QA.
 ---
 
-# Campus Paper Downloader (v3.1 Discovery + 10s Warmup + TDM + Dual-Track Engine + Streaming QA)
+# Campus Paper Downloader (v3.2 Discovery + DirectOA/Unpaywall + Dual-Track Engine + Streaming QA)
 
 Streamlined, compliant workflow for discovering and batch-downloading authentic
 publisher PDFs on a university campus network without disturbing the user's normal
 browsing, while strictly verifying every downloaded file across pages 1–3 via a
 streaming 10-paper QA pipeline.
 
-## Primary Workflow (v3.1 — Fastest, Unattended & Default)
+## Primary Workflow (v3.2 — Fastest, Unattended & Default)
 
 Use this **hybrid pipeline** by default whenever the user drops any task
 document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists),
 or asks to discover & download top-journal literature for a research topic without an existing list:
 
 0. **Stage 0 (Optional — Topic-Only Mode, No Input List) — Top-Journal Discovery + Parallel `flash` Abstract Screening**
-   - When the user gives a **research topic** (e.g., "last 10 years of top-journal 1D cutting stock algorithms") instead of a list:
-   - Run `campus_dl.py discover` to scan top-journal ISSN whitelists (`--preset or-ie` / `scheduling` / custom `--issns`) via Crossref + optional OpenAlex + OpenCitations/Semantic Scholar citation snowballing from classic seed DOIs + Semantic Scholar batch abstract enrichment, cross-checked against an existing `.bib` file (`--exclude-bib`):
+   - When the user gives a **research topic** (e.g., "last 10 years of top-journal 1D cutting stock algorithms" or "BPC + ML") instead of a list:
+   - Run `campus_dl.py discover` to scan top-journal ISSN whitelists (`--preset or-ie` [42 journals incl. TS/IJOO/TRB/TRC/TRE/MOR/SIOPT], `or-ml` [OR+AI/ML top journals incl. AIJ/JAIR/JMLR/TPAMI/AAAI], `routing-bpc` [VRP/BPC core], `scheduling`, or custom `--issns`) via 8-ISSN batched Crossref queries with automatic 429/5xx exponential backoff + `.cd` companion-code DOI auto-filtering + optional OpenAlex + OpenCitations/Semantic Scholar forward citation **and backward reference/co-citation** snowballing from classic seed DOIs + Semantic Scholar batch abstract enrichment, cross-checked against an existing `.bib` file (`--exclude-bib`) with `failed_requests` telemetry in `discover_stats.json`:
      ```powershell
      uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" discover `
        --queries "cutting stock,one-dimensional cutting,arc-flow,branch-and-price cutting" `
@@ -45,20 +39,19 @@ or asks to discover & download top-journal literature for a research topic witho
 1. **Stage 1 — AI Normalizes Arbitrary Input -> Canonical `manifest.json`**
    - Read the user's input document (for clean structured `.docx`/`.csv`/`.xlsx`/`.txt`,
      pass it directly; for messy/free-form documents, extract a clean JSON array of
-     `{title, authors, year, journal_info, doi, url, pdf_url, cnki_url, folder, filename}`).
+     `{title, authors, year, journal_info, doi, url, pdf_url, oa_pdf_url, cnki_url, folder, filename}`).
    - Initialize Git in the isolated `<WORKSPACE>` (ignore `*.pdf`, `*.part`, `.cache/`)
      and commit the original input file as a backup checkpoint.
-   - Run `prepare-manifest` (strips Founder PUA chars, deduplicates filenames, routes
-     slider-guarded Chinese portals straight to CNKI, and optionally reuses verified
-     PDFs from existing lab libraries in milliseconds):
+   - Run `prepare-manifest` (strips Founder PUA chars, deduplicates filenames, preserves `oa_pdf_url`, routes direct-OA PDF URLs like JMLR/NeurIPS/ICML/AAAI/arXiv to `direct_oa`, routes slider-guarded Chinese portals straight to CNKI, and optionally reuses verified PDFs from existing lab libraries in milliseconds):
      ```powershell
      uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" prepare-manifest `
        --input "<RAW_INPUT_OR_JSON>" `
        --workspace "<WORKSPACE>" `
        [--local-library "<EXISTING_LAB_LIBRARY_DIR>"]
      ```
-2. **Stage 1.5 (Recommended for Unattended Runs) — 10-Second Pre-Flight Warmup (`campus_dl.py warmup`)**
-   - Before attaching Playwright CDP, run `warmup --open` so Chrome opens **all** needed browser-cookie sites (1 clean HTML article URL per needed publisher—automatically skipping pure-HTTP Springer/CN_OA/INFORMS and skipping Elsevier/Wiley if official TDM API tokens are configured via `configure-tdm`):
+2. **Stage 1.5 (Cold-Session / Turnstile Recommended) — 10-Second Pre-Flight Warmup (`campus_dl.py warmup`)**
+   - **When to run**: On a cold browser session or whenever the manifest contains Turnstile-gated sites (`tf`, `wiley`) or `cnki` (you may skip directly to Stage 2 if the batch is Elsevier/IEEE-only and those sites are already warm in Chrome).
+   - Run `warmup --open` **before** attaching Playwright CDP so Chrome opens **all** needed browser-cookie sites (1 clean HTML article URL per needed publisher—automatically skipping pure-HTTP `springer` / `direct_oa` / `cn_oa` / `informs` and skipping Elsevier/Wiley if official TDM API tokens are configured via `configure-tdm`):
      ```powershell
      uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" warmup `
        --manifest "<WORKSPACE>/.cache/manifest.json" `
@@ -70,7 +63,7 @@ or asks to discover & download top-journal literature for a research topic witho
    - **Single-Connection Everyday Chrome Rule (CRITICAL — uses standard everyday Chrome port 9222, prevents repeated remote-debugging popups)**:
      - **Always connect to the user's everyday desktop Chrome** (`--remote-debugging-port=9222` or Chrome 136+ `chrome://inspect/#remote-debugging` -> `DevToolsActivePort`). Do NOT launch a hidden second Chrome from an agent shell (on Windows, agent-spawned Chrome runs on an invisible WindowStation).
      - **DO NOT call `chrome-devtools` MCP tools** (like `list_pages` / `new_page`) when running `campus_dl.py engine` — mixing MCP and `engine` opens two separate WebSocket clients and causes extra Chrome 136+ approval prompts!
-     - **Always pass `--keep-alive-on-block`** to `engine` so the single approved CDP connection stays alive across session-refresh or CNKI puzzle blocks (`elsevier`, `cnki`): after the user confirms, run `campus_dl.py resume --workspace <WORKSPACE>` to reset the tab back to origin and resume in-place with **zero** reconnect popups! For **Cloudflare Turnstile** channels (`tf`, `wiley`), v3.0 automatically navigates to the clean HTML article page (`/doi/full/{doi}` or `/doi/{doi}`), finishes any other ready browser channels first, and cleanly **detaches Playwright CDP (`exit 42`)** so Chrome's automation banner disappears and Turnstile passes in seconds without spinning forever; on restart, `engine` automatically resets stale `blocked_human` channels to `ready`.
+     - **Always pass `--keep-alive-on-block`** to `engine` so the single approved CDP connection stays alive across session-refresh or CNKI puzzle blocks (`elsevier`, `cnki`): after the user confirms, run `campus_dl.py resume --workspace <WORKSPACE>` to reset the tab back to origin and resume in-place with **zero** reconnect popups! For **Cloudflare Turnstile** channels (`tf`, `wiley`), v3.2 automatically navigates to the clean HTML article page (`/doi/full/{doi}` or `/doi/{doi}`), finishes any other ready browser channels first, **immediately detaches Playwright CDP while letting background pure-HTTP tracks (`springer`, `direct_oa`, `openalex_oa`, TDM) finish cleanly without aborting**, and exits `42` so Chrome's automation banner disappears and Turnstile passes in seconds; on restart, `engine` automatically resets stale `blocked_human` channels to `ready`.
      - **Zero duplicate tabs & zero C-drive downloads**: `_create_background_page` uses Playwright's native `context.expect_page()` + orphan target cleanup (never blocking `time.sleep`), so each publisher opens at most 1 quiet background tab; `run_cnki_batch` redirects Chrome's download directory via CDP `Browser.setDownloadBehavior` into `<WORKSPACE>/.cache/cnki_downloads` and restores the user's default browser setting in `finally:`.
    - Start the deterministic Python engine (`campus_dl.py engine`) in background:
      ```powershell
@@ -80,23 +73,25 @@ or asks to discover & download top-journal literature for a research topic witho
        --batch-size 10 `
        --keep-alive-on-block
      ```
-     - **Why v3.0 beats turn-by-turn MCP scripting**: Connects directly to the user's
+     - **Why v3.2 beats turn-by-turn MCP scripting**: Connects directly to the user's
        everyday desktop Chrome via Playwright CDP (`127.0.0.1:9222` or Chrome 136+
        `DevToolsActivePort`, **never downloads Chromium**), transfers Elsevier 25-PII
        ZIPs & PDFs over CDP WebSocket in 3 MiB slices (**eliminating Chrome 142+ LNA
-       prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**), assigns multi-PDF
-       Elsevier ZIP entries via **exact Hungarian maximum-weight bipartite matching**
-       (PII + DOI + Page-1 title LCS anchors prevent same-author title-overlap swaps!),
-       runs pure-HTTP channels (`springer`, domain-concurrent `cn_oa`, and the 4-source
-       legal OA waterfall `OpenAlex -> Optimization-Online -> HAL -> arXiv`) in parallel
-       with single-owner Chrome channels ordered cooldown-first (`ieee` -> `informs` ->
-       `elsevier` -> `tf` -> `wiley` -> `sage` -> `cnki`, including Wiley-Blackwell
-       `10.1111/*` & legacy JORS `10.1057/*` routing, single-paper 403 OA rerouting, and
-       transient `http_0` backoff retry), recovers automatically from Playwright
-       `Execution context was destroyed` errors, isolates single-channel errors, backfills
-       any orphan pending PDFs on restart, uses cross-process locked state merging, and
-       emits an atomic QA batch packet `.cache/qa_batches/batch_NNN.json` every
-       **10 landed PDFs** (flushing tail batches before any cooldown or block).
+       prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**), enforces
+       **Page-1 header ordered-bigram title verification** (blocking same-author follow-up
+       papers that cite an earlier title in Related Work), **bidirectional OA title similarity
+       (`>= 0.72`)**, and **pre-save SHA-256 dedup across every channel**, assigns multi-PDF
+       Elsevier ZIP entries via **exact Hungarian maximum-weight bipartite matching**,
+       runs pure-HTTP channels (`springer`, `direct_oa`, domain-concurrent `cn_oa`, TDM,
+       and the **6-source legal OA waterfall** `manifest oa_pdf_url -> Unpaywall -> OpenAlex
+       -> Optimization-Online -> HAL -> arXiv`) in parallel with single-owner Chrome channels
+       ordered cooldown-first (`ieee` -> `informs` -> `elsevier` -> `tf` -> `wiley` -> `sage`
+       -> `cnki`), keeps pure-HTTP tracks running to completion even if Chrome detaches on
+       Turnstile, recovers automatically from Playwright `Execution context was destroyed`
+       errors, isolates single-channel errors, backfills any orphan pending PDFs on restart,
+       uses cross-process locked state merging, and emits an atomic QA batch packet
+       `.cache/qa_batches/batch_NNN.json` every **10 landed PDFs** (flushing tail batches
+       before any cooldown or block).
    - **Immediately in the same turn**, spawn 1 persistent `self` subagent with
      `Model: "flash"` (`Role: "Streaming 10-Paper PDF QA Auditor"`):
      - Loop: run `uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" qa-next --workspace "<WORKSPACE>"`.
@@ -490,22 +485,27 @@ stdout:
   outside any Git repo (`~/.campus_paper_downloader/credentials.json`); when configured, `engine`
   runs Elsevier/Wiley on pure HTTP with automatic circuit-breaker fallback to browser channels on
   401/403/429 or Elsevier 1-page preview stubs.
-- `discover`: **v2.3 generic top-journal literature discovery** — scans top-journal ISSN
-  whitelists (`--preset or-ie` / `scheduling` / custom `--issns`) via Crossref + optional
-  OpenAlex (gracefully skips on 429) + OpenCitations/Semantic Scholar citation snowballing
-  (`--snowball-dois`) + Semantic Scholar batch abstract enrichment + `--exclude-bib` DOI
-  cross-check, outputting `candidates.json`, `candidates.csv`, and `discover_stats.json`.
+- `discover`: **v3.2 generic top-journal literature discovery** — scans top-journal ISSN
+  whitelists (`--preset or-ie` [42 journals] / `or-ml` / `routing-bpc` / `scheduling` / custom
+  `--issns`) via 8-ISSN batched Crossref queries with 429/5xx exponential backoff + `.cd` DOI
+  auto-filtering + optional OpenAlex + OpenCitations/Semantic Scholar forward citation & backward
+  reference/co-citation snowballing (`--snowball-dois`) + Semantic Scholar batch abstract
+  enrichment + `--exclude-bib` DOI cross-check, outputting `candidates.json`, `candidates.csv`,
+  and `discover_stats.json` (with `failed_requests` telemetry).
 - `prepare-manifest`: Normalizes any AI-exported `.json` or `.docx`/`.csv`/`.xlsx`/`.txt`
-  into canonical `.cache/manifest.json` (strips Founder PUA chars, routes Chinese OA vs CNKI,
-  deduplicates filenames, and optionally reuses verified PDFs from `--local-library`).
-- `engine`: **v2.0 dual-track automated runner** — runs pure-HTTP channels (`springer`,
-  `cn_oa`, `openalex_oa`) in parallel with single-owner Playwright CDP Chrome channels
-  (`tf`, `wiley`, `sage`, `elsevier` 25-PII ZIP, `ieee` 2-step, `informs` probe, `cnki`
-  multi-tab collector), uses 3 MiB WebSocket chunked transfer (zero LNA prompts, zero MCP
-  frame limits), rotates around cooldowns, persists `.cache/run_state.json`, emits 10-paper
-  QA batches (`.cache/qa_batches/batch_NNN.json`), and exits cleanly with `0` / `42` (human)
-  / `43` (cooling or UTC 204) / `44` (QA early-stop). Supports `--interactive` for direct
-  terminal use without an AI agent.
+  into canonical `.cache/manifest.json` (strips Founder PUA chars, preserves `oa_pdf_url`,
+  routes direct OA PDFs to `direct_oa`, routes Chinese OA vs CNKI, deduplicates filenames, and
+  optionally reuses verified PDFs from `--local-library`).
+- `engine`: **v3.2 dual-track automated runner** — runs pure-HTTP channels (`springer`,
+  `direct_oa`, `cn_oa`, TDM, and 6-source `openalex_oa` incl. Unpaywall + `oa_pdf_url`) in
+  parallel with single-owner Playwright CDP Chrome channels (`ieee`, `informs`, `elsevier`
+  25-PII ZIP with Hungarian matching, `tf`, `wiley`, `sage`, `cnki` multi-tab collector),
+  enforces Page-1 header ordered-bigram title verification + pre-save SHA-256 dedup across all
+  channels, keeps pure-HTTP tracks running to completion when Chrome detaches on Turnstile,
+  uses 3 MiB WebSocket chunked transfer (zero LNA prompts, zero MCP frame limits), persists
+  `.cache/run_state.json`, emits 10-paper QA batches (`.cache/qa_batches/batch_NNN.json`), and
+  exits cleanly with `0` / `42` (human) / `43` (cooling or UTC 204) / `44` (QA early-stop).
+  Supports `--interactive` for direct terminal use without an AI agent.
 - `qa-next`: Returns the next unreviewed streaming QA batch JSON (with Page-1 excerpts,
   SHA-256 duplicate flags, and PyMuPDF Page-1 PNG thumbnails for scanned/borderline PDFs).
 - `qa-verdict`: Records per-batch QA sign-off, atomically quarantines failed PDFs into

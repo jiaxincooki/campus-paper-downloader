@@ -214,6 +214,18 @@ class RunState:
                     out.setdefault(h, int(k))
             return out
 
+    def find_duplicate_sha256(self, sha256: str, exclude_index: int) -> int | None:
+        """Return another paper's index if identical PDF bytes are already saved (pre-save dedup gate)."""
+        if not sha256:
+            return None
+        with self._lock:
+            for k, v in self._data["papers"].items():
+                if int(k) == int(exclude_index):
+                    continue
+                if v.get("sha256") == sha256 and v.get("status") in {"downloaded", "reused_local"}:
+                    return int(k)
+        return None
+
     def mark_downloaded(
         self,
         index: int,

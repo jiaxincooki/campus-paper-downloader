@@ -1,11 +1,12 @@
-# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.1）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.2）
 
 这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 前置 10 秒集中热身 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
-v3.1 在 v3.0（1D-CSP 137/148 与 3D-BPP 116/120，本校订阅 5 大出版商 **100% 满收、0 错篇、0 重复、0 互换**）基础上，进一步打通**“尽量无人值守、减少中途打断”**：
-- **前置 10 秒集中热身（`campus_dl.py warmup --open`）**：在连接 Playwright 之前，自动扫描清单里真正需要浏览器 Cookie 的站点（自动跳过 Springer/开放稿及已配 TDM 通道），用正常 Chrome 一次性打开 1–3 个干净正文页（无 Playwright 黄条，Cloudflare 2 秒过）；开头 10 秒集中点完后即可离开电脑，后续全程无人值守；
-- **可选官方免费 TDM 纯 HTTP 通道（`campus_dl.py configure-tdm`）**：支持用户自行配置官方免费 `Elsevier X-ELS-APIKey` 与 `Wiley-TDM-Client-Token`（保存在用户目录 `~/.campus_paper_downloader/credentials.json`，绝不入 Git），配置后纯 HTTP 直拉免开浏览器；若遇 401/403/429 或 Elsevier 1 页预览残件，自动熔断无缝回退到浏览器通道，零丢篇；
-- **无清单顶刊召回（`campus_dl.py discover`）**：33 本运筹与工业工程顶刊 ISSN 白名单 Crossref 并发扫描 + 经典基石论文正向施引滚雪球 + `.bib` 自动去重 + MathML 标题清洗 + 并行 `flash` 语义精筛；
-- **固定 Python 双轨高速引擎**：原生 `expect_page` 单后台标签零重复、3 MiB WebSocket 分片（零 LNA 弹窗、零 MCP 8MB 断连）、**Elsevier 多篇 ZIP 匈牙利算法全局最优匹配**、**Cloudflare Turnstile 自动断开 CDP + 干净正文页引导**、单篇 403 自动转开放稿与 `http_0` 退避重试、四路合法 OA 瀑布（`OpenAlex → Optimization-Online → HAL → arXiv`）；
+v3.2 基于独立盲测复盘（`BPC + 机器学习` 2016–2026：51/58、全程仅人工点 1 次、0 错篇）全面修复全部 P0/P1 隐患，并在 v3.0/v3.1（1D-CSP 137/148、3D-BPP 116/120）基础上升级：
+- **英文首页标题有序双词门禁 + 全通道落盘前 SHA-256 防重**：杜绝同作者后续论文因在 Page 2–3 引用前作标题或共享词袋而被误判放行，且所有 HTTP/浏览器通道落盘前实时拦截重复 SHA-256；OA 候选标题匹配升级为严格双向 Jaccard（`>= 0.72`）；
+- **顶刊召回引擎大幅加固（`campus_dl.py discover`）**：`or-ie` 扩充至 42 刊（补齐 `TS` / `IJOO` / `TRB/C/E` / `MOR` / `SIOPT` / `ORP` / `EJTL`），新增 **`or-ml`**（OR+AI/ML 顶刊：`AIJ`/`JAIR`/`JMLR`/`TPAMI`/`AAAI`）与 **`routing-bpc`** 预设；8-ISSN 合并批量查询 + Crossref 429/5xx 指数退避重试 + 自动过滤 `.cd` 伴随代码 DOI + 种子论文**后向参考文献与共引挖掘** + `failed_requests` 遥测；
+- **纯 HTTP 开放通道升级（`DirectOAChannel` + 6 路合法 OA 瀑布）**：原生支持清单直连 `pdf_url`/`oa_pdf_url`（JMLR、NeurIPS、ICML、AAAI、arXiv 等顶会/OA 期刊直下），未订阅出版商 OA 瀑布升级为 **`manifest oa_pdf_url → Unpaywall API → OpenAlex → Optimization-Online → HAL → arXiv`**；
+- **浏览器遇人机验证不打断后台纯 HTTP 轨**：遇 Turnstile 需要人工点一下时，引擎立即断开 Playwright CDP 让 Chrome 顺滑过验证，同时不中断后台 `springer`/`direct_oa`/`openalex_oa`/TDM 线程，让纯 HTTP 队列跑完再优雅退出 `42`；
+- **前置 10 秒集中热身（`campus_dl.py warmup --open`）+ 可选官方免费 TDM 通道（`configure-tdm`）**：冷启动或含 T&F/Wiley/CNKI 时先花 10 秒集中热身，后续脱手跑完；另配 `scripts/sync_global_skill.ps1` 一键镜像同步至全局技能实体目录（解决 Windows Junction 无法被 Antigravity 自动发现的问题）。
 - **每 10 篇 `flash` 子智能体流式质检**：落盘即验前三页标题/作者/页数 + SHA-256 查重 + PyMuPDF 扫描版首页缩略图视觉复核 + 异常自动隔离早停。
 
 同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均严格走高校校园网合法权限与官方开放接口，绝不触碰影子图书馆、绝不绕过验证码。
@@ -17,12 +18,13 @@ v3.1 在 v3.0（1D-CSP 137/148 与 3D-BPP 116/120，本校订阅 5 大出版商 
 ```text
 campus-paper-downloader/
 ├── pyproject.toml                    # uv 依赖清单（pypdf / pymupdf / certifi / playwright / openpyxl）
-├── SKILL.md                          # AI Agent 技能说明书（v3.0 端到端检索+混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
-├── README.md                         # 本文件：使用指南、v3.0 特性与各出版商实测配额参考
+├── SKILL.md                          # AI Agent 技能说明书（v3.2 端到端检索+混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
+├── README.md                         # 本文件：使用指南、v3.2 特性与各出版商实测配额参考
 ├── scripts/
-│   ├── campus_dl.py                  # 主入口 CLI（v3.0: discover / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
-│   └── runner/                       # v3.0 双轨引擎（33 刊 discover + 匈牙利 ZIP 匹配 + 四路合法 OA 瀑布 + Turnstile 断开护航 + 流式 QA）
-├── tests/                            # 57 项自动化单元与端到端集成回归测试套件（pytest）
+│   ├── campus_dl.py                  # 主入口 CLI（v3.2: discover / warmup / configure-tdm / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
+│   ├── sync_global_skill.ps1         # Windows 全局技能目录镜像同步脚本（生成实体目录避免 Junction 被跳过）
+│   └── runner/                       # v3.2 双轨引擎（42+刊 discover + DirectOA/Unpaywall 6 路 OA + 匈牙利 ZIP 匹配 + Turnstile 非阻断脱离 + 流式 QA）
+├── tests/                            # 67 项自动化单元与端到端集成回归测试套件（pytest）
 ├── docs/superpowers/                 # v2.0 设计规格书与实施计划
 └── references/
     ├── publisher_playbooks.md        # Elsevier / T&F / Springer / Wiley / IEEE / SAGE / 知网通道脚本与配额细则

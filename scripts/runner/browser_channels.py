@@ -208,8 +208,14 @@ def run_elsevier_batch(
             zip_entries, remaining_candidates, papers_by_idx, idx_by_pii
         )
         for paper, pdf_bytes, pages, msg in optimal_matches:
-            saved = campus_dl.save_atomic(workspace, paper, pdf_bytes)
             sha = hashlib.sha256(pdf_bytes).hexdigest()
+            dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+            if dup_of is not None:
+                state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                if int(paper["index"]) in remaining_candidates:
+                    remaining_candidates.remove(int(paper["index"]))
+                continue
+            saved = campus_dl.save_atomic(workspace, paper, pdf_bytes)
             rel = f"{paper['folder']}/{paper['filename']}"
             state.mark_downloaded(paper["index"], "elsevier", rel, sha, pages, msg)
             emitter.record_landed(paper, saved, pdf_bytes, pages, True, msg)
@@ -307,12 +313,16 @@ def _run_direct_browser_pdf_channel(
         else:
             ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
             if ok:
-                saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
                 sha = hashlib.sha256(res.body_bytes).hexdigest()
-                rel = f"{paper['folder']}/{paper['filename']}"
-                state.mark_downloaded(paper["index"], channel, rel, sha, pages, msg)
-                emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
-                downloaded += 1
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], channel, rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                    downloaded += 1
             else:
                 state.mark_failed(paper["index"], msg)
 
@@ -410,12 +420,16 @@ def run_ieee_batch(
         else:
             ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(r2.body_bytes, paper)
             if ok:
-                saved = campus_dl.save_atomic(workspace, paper, r2.body_bytes)
                 sha = hashlib.sha256(r2.body_bytes).hexdigest()
-                rel = f"{paper['folder']}/{paper['filename']}"
-                state.mark_downloaded(paper["index"], "ieee", rel, sha, pages, msg)
-                emitter.record_landed(paper, saved, r2.body_bytes, pages, True, msg)
-                downloaded += 1
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, r2.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "ieee", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, r2.body_bytes, pages, True, msg)
+                    downloaded += 1
             else:
                 state.mark_failed(paper["index"], msg)
 
@@ -457,12 +471,16 @@ def run_sage_batch(
         if res.ok and b"%PDF-" in res.body_bytes[:1024]:
             ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
             if ok:
-                saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
                 sha = hashlib.sha256(res.body_bytes).hexdigest()
-                rel = f"{paper['folder']}/{paper['filename']}"
-                state.mark_downloaded(paper["index"], "sage", rel, sha, pages, msg)
-                emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
-                downloaded += 1
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "sage", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                    downloaded += 1
             else:
                 state.mark_failed(paper["index"], msg)
         elif _is_challenge(res.status, res.text_preview):
@@ -510,12 +528,16 @@ def run_informs_probe_or_batch(
     if res.ok and b"%PDF-" in res.body_bytes[:1024]:
         ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, first)
         if ok:
-            saved = campus_dl.save_atomic(workspace, first, res.body_bytes)
             sha = hashlib.sha256(res.body_bytes).hexdigest()
-            rel = f"{first['folder']}/{first['filename']}"
-            state.mark_downloaded(first["index"], "informs", rel, sha, pages, msg)
-            emitter.record_landed(first, saved, res.body_bytes, pages, True, msg)
-            downloaded += 1
+            dup_of = state.find_duplicate_sha256(sha, exclude_index=int(first["index"]))
+            if dup_of is not None:
+                state.mark_failed(first["index"], f"duplicate_sha256_of_#{dup_of}")
+            else:
+                saved = campus_dl.save_atomic(workspace, first, res.body_bytes)
+                rel = f"{first['folder']}/{first['filename']}"
+                state.mark_downloaded(first["index"], "informs", rel, sha, pages, msg)
+                emitter.record_landed(first, saved, res.body_bytes, pages, True, msg)
+                downloaded += 1
 
     if len(papers) > 1:
         rest = _run_direct_browser_pdf_channel(
@@ -631,13 +653,17 @@ def run_cnki_batch(
                 scanned_ok, scanned_pages = _looks_like_scanned_cjk_pdf(data, paper, msg)
 
             if ok or scanned_ok:
-                final_pages = pages if ok else scanned_pages
-                saved = campus_dl.save_atomic(workspace, paper, data)
                 sha = hashlib.sha256(data).hexdigest()
-                rel = f"{paper['folder']}/{paper['filename']}"
-                state.mark_downloaded(paper["index"], "cnki", rel, sha, final_pages, msg)
-                emitter.record_landed(paper, saved, data, final_pages, ok, msg)
-                downloaded += 1
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    final_pages = pages if ok else scanned_pages
+                    saved = campus_dl.save_atomic(workspace, paper, data)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "cnki", rel, sha, final_pages, msg)
+                    emitter.record_landed(paper, saved, data, final_pages, ok, msg)
+                    downloaded += 1
                 try:
                     os.remove(landed)
                 except OSError:

@@ -1,7 +1,7 @@
 [project]
 name = "campus-paper-downloader"
-version = "3.1.0"
-description = "v3.1 compliant campus-network top-journal discovery, 10-second pre-flight warmup, optional official Elsevier/Wiley TDM pure-HTTP channels, dual-track engine, and streaming 10-paper QA"
+version = "3.2.0"
+description = "v3.2 compliant campus-network top-journal discovery (42+ OR/IE/OR-ML journals, 429 retry, backward-ref mining), 10s pre-flight warmup, DirectOA + 6-source Unpaywall/OA waterfall, dual-track engine with Page-1 title-bigram & pre-save SHA-256 guards, and streaming 10-paper QA"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

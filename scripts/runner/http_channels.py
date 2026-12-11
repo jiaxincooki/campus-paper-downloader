@@ -244,8 +244,12 @@ class SpringerDirectChannel:
             if not ok:
                 self.state.mark_failed(paper["index"], msg)
                 return False, msg
-            saved = campus_dl.save_atomic(self.workspace, paper, data)
             sha = hashlib.sha256(data).hexdigest()
+            dup_of = self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+            if dup_of is not None:
+                self.state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                return False, f"duplicate_sha256_of_#{dup_of}"
+            saved = campus_dl.save_atomic(self.workspace, paper, data)
             rel = f"{paper['folder']}/{paper['filename']}"
             self.state.mark_downloaded(paper["index"], "springer", rel, sha, pages, msg)
             self.emitter.record_landed(paper, saved, data, pages, True, msg)
@@ -396,9 +400,16 @@ class ChineseOAPortalChannel:
                         counts["rerouted"] += 1
                     return
 
+                sha = hashlib.sha256(data).hexdigest()
+                dup_of = self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    self.state.reroute_paper(paper["index"], "cnki", reason=f"duplicate_sha256_of_#{dup_of}")
+                    with count_lock:
+                        counts["rerouted"] += 1
+                    return
+
                 final_pages = pages if ok else scanned_pages
                 saved = campus_dl.save_atomic(self.workspace, paper, data)
-                sha = hashlib.sha256(data).hexdigest()
                 rel = f"{paper['folder']}/{paper['filename']}"
                 self.state.mark_downloaded(paper["index"], "cn_oa", rel, sha, final_pages, msg)
                 self.emitter.record_landed(paper, saved, data, final_pages, ok, msg)
@@ -458,8 +469,87 @@ class ChineseOAPortalChannel:
         return {"downloaded": total_dl, "rerouted_to_cnki": total_rerouted, "stop_kind": "done"}
 
 
+class DirectOAChannel:
+    """Pure-HTTP concurrent downloader for direct OA PDF URLs (JMLR, NeurIPS, ICML, AAAI, arXiv, etc.)."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state: RunState,
+        emitter: BatchEmitter,
+        workers: int = 3,
+        pause_seconds: float = 0.4,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.state = state
+        self.emitter = emitter
+        self.workers = max(1, workers)
+        self.pause_seconds = pause_seconds
+        self.stop_event = stop_event
+
+    def _should_stop(self) -> bool:
+        return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
+
+    def _download_one(self, paper: dict[str, Any]) -> tuple[bool, str]:
+        if self._should_stop():
+            return False, "stopped"
+        pdf_url = (paper.get("pdf_url") or paper.get("oa_pdf_url") or "").strip()
+        if not pdf_url.startswith(("http://", "https://")):
+            self.state.mark_failed(paper["index"], "missing_direct_pdf_url")
+            return False, "missing_direct_pdf_url"
+        try:
+            st, _, data = direct_http_get(
+                pdf_url,
+                headers={"User-Agent": "campus-paper-downloader/3.2 (academic-direct-oa)"},
+                timeout=25.0,
+                wall_clock_deadline=60.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st != 200 or b"%PDF-" not in data[:1024]:
+                self.state.mark_failed(paper["index"], f"direct_oa_http_{st}")
+                return False, f"direct_oa_http_{st}"
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+            if not ok:
+                self.state.mark_failed(paper["index"], f"direct_oa_verify:{msg}")
+                return False, msg
+            sha = hashlib.sha256(data).hexdigest()
+            dup_of = self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+            if dup_of is not None:
+                self.state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                return False, f"duplicate_sha256_of_#{dup_of}"
+            saved = campus_dl.save_atomic(self.workspace, paper, data)
+            rel = f"{paper['folder']}/{paper['filename']}"
+            self.state.mark_downloaded(paper["index"], "direct_oa", rel, sha, pages, f"direct_oa:{msg}")
+            self.emitter.record_landed(paper, saved, data, pages, True, f"direct_oa:{msg}")
+            return True, msg
+        except InterruptedError:
+            return False, "stopped"
+        except Exception as e:
+            self.state.mark_failed(paper["index"], f"direct_oa_err:{type(e).__name__}")
+            return False, f"direct_oa_err:{type(e).__name__}"
+        finally:
+            if self.pause_seconds > 0 and not self._should_stop():
+                time.sleep(self.pause_seconds)
+
+    def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
+        downloaded = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futs = [pool.submit(self._download_one, p) for p in papers]
+            for fut in as_completed(futs):
+                ok, _ = fut.result()
+                if ok:
+                    downloaded += 1
+                else:
+                    failed += 1
+        return {"downloaded": downloaded, "failed": failed, "stop_kind": "done"}
+
+
 class OpenAlexOAChannel:
-    """Multi-source legal OA fallback (OpenAlex -> Optimization-Online -> HAL -> arXiv) for unsubscribed publishers."""
+    """6-source legal OA waterfall (manifest oa_pdf_url -> Unpaywall -> OpenAlex -> OptOnline -> HAL -> arXiv)."""
 
     def __init__(
         self,
@@ -470,6 +560,7 @@ class OpenAlexOAChannel:
         mailto: str = "campus-paper-downloader@example.org",
         pause_seconds: float = 0.2,
         stop_event: threading.Event | None = None,
+        unpaywall_base: str = "https://api.unpaywall.org",
         opt_online_base: str = "https://optimization-online.org",
         hal_base: str = "https://api.archives-ouvertes.fr",
         arxiv_base: str = "https://export.arxiv.org",
@@ -482,6 +573,7 @@ class OpenAlexOAChannel:
         self.mailto = mailto
         self.pause_seconds = pause_seconds
         self.stop_event = stop_event
+        self.unpaywall_base = (unpaywall_base or "").rstrip("/")
         self.opt_online_base = (opt_online_base or "").rstrip("/")
         self.hal_base = (hal_base or "").rstrip("/")
         self.arxiv_base = (arxiv_base or "").rstrip("/")
@@ -497,12 +589,57 @@ class OpenAlexOAChannel:
 
     @staticmethod
     def _title_overlap(target_title: str, cand_title: str) -> float:
+        """Bidirectional content-word similarity (penalizes sibling papers with extra/swapped key nouns)."""
         t_clean = re.sub(r"[^a-z0-9]+", " ", campus_dl.fold_ascii(target_title)).strip()
         c_clean = re.sub(r"[^a-z0-9]+", " ", campus_dl.fold_ascii(cand_title)).strip()
-        words = [w for w in t_clean.split() if len(w) >= 4]
-        if not words or not c_clean:
+        t_set = {w for w in t_clean.split() if len(w) >= 3 and w not in campus_dl.STOPWORDS}
+        c_set = {w for w in c_clean.split() if len(w) >= 3 and w not in campus_dl.STOPWORDS}
+        if not t_set or not c_set:
             return 0.0
-        return sum(1 for w in words if w in c_clean) / len(words)
+        inter = len(t_set & c_set)
+        return inter / max(len(t_set), len(c_set))
+
+    def _lookup_manifest_oa_urls(self, paper: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+        for field in ("oa_pdf_url", "pdf_url"):
+            u = (paper.get(field) or "").strip()
+            if u.startswith(("http://", "https://")) and u not in out:
+                out.append(u)
+        return out
+
+    def _lookup_unpaywall_urls(self, paper: dict[str, Any]) -> list[str]:
+        if not self.enable_extra_repos or not self.unpaywall_base:
+            return []
+        doi = (paper.get("doi") or "").strip()
+        if not doi:
+            return []
+        url = f"{self.unpaywall_base}/v2/{urllib.parse.quote(doi, safe='/')}?email={urllib.parse.quote(self.mailto)}"
+        try:
+            st, _, body = direct_http_get(
+                url,
+                headers={"User-Agent": f"campus-paper-downloader/3.2 (mailto:{self.mailto})"},
+                timeout=15.0,
+                wall_clock_deadline=25.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st != 200:
+                return []
+            data = json.loads(body.decode("utf-8", errors="ignore"))
+            out: list[str] = []
+            best = data.get("best_oa_location") or {}
+            if best.get("url_for_pdf"):
+                out.append(str(best["url_for_pdf"]))
+            for loc in data.get("oa_locations") or []:
+                u = (loc or {}).get("url_for_pdf")
+                if u and str(u) not in out:
+                    out.append(str(u))
+            return out
+        except InterruptedError:
+            raise
+        except Exception:
+            return []
 
     def _candidate_pdf_urls(self, work: dict[str, Any]) -> list[str]:
         urls: list[str] = []
@@ -568,7 +705,7 @@ class OpenAlexOAChannel:
             out: list[str] = []
             for post in posts:
                 ptitle = html.unescape(str((post.get("title") or {}).get("rendered") or ""))
-                if self._title_overlap(title, ptitle) < 0.65:
+                if self._title_overlap(title, ptitle) < 0.72:
                     continue
                 content = str((post.get("content") or {}).get("rendered") or "")
                 for pdf_u in re.findall(r'https?://[^"\'<>\s]+\.pdf', content, re.IGNORECASE):
@@ -609,7 +746,7 @@ class OpenAlexOAChannel:
             for doc in docs:
                 t_val = doc.get("title_s")
                 ctitle = " ".join(t_val) if isinstance(t_val, list) else str(t_val or "")
-                if self._title_overlap(title, ctitle) < 0.65:
+                if self._title_overlap(title, ctitle) < 0.72:
                     continue
                 fmain = str(doc.get("fileMain_s") or "").strip()
                 if fmain and fmain not in out:
@@ -654,7 +791,7 @@ class OpenAlexOAChannel:
             for entry in root.findall("a:entry", ns):
                 et = " ".join((entry.findtext("a:title", "", ns) or "").split())
                 aid = (entry.findtext("a:id", "", ns) or "").strip()
-                if self._title_overlap(title, et) >= 0.65 and "/abs/" in aid:
+                if self._title_overlap(title, et) >= 0.72 and "/abs/" in aid:
                     pdf_u = aid.replace("/abs/", "/pdf/") + ".pdf"
                     if pdf_u not in out:
                         out.append(pdf_u)
@@ -682,8 +819,10 @@ class OpenAlexOAChannel:
                 ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
                 if not ok:
                     continue
-                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 sha = hashlib.sha256(data).hexdigest()
+                if self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"])) is not None:
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 rel = f"{paper['folder']}/{paper['filename']}"
                 self.state.mark_downloaded(paper["index"], "openalex_oa", rel, sha, pages, f"{source_tag}:{msg}")
                 self.emitter.record_landed(paper, saved, data, pages, True, f"{source_tag}:{msg}")
@@ -703,6 +842,8 @@ class OpenAlexOAChannel:
             try:
                 got = False
                 for source_tag, lookup in (
+                    ("manifest_oa", self._lookup_manifest_oa_urls),
+                    ("unpaywall", self._lookup_unpaywall_urls),
                     ("oa", self._lookup_openalex_urls),
                     ("opt_online", self._lookup_opt_online_urls),
                     ("hal", self._lookup_hal_urls),
@@ -817,8 +958,13 @@ class WileyTDMChannel:
                     self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_verify:{msg}")
                     rerouted += 1
                     continue
-                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 sha = hashlib.sha256(data).hexdigest()
+                dup_of = self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    self.state.reroute_paper(paper["index"], "wiley", reason=f"wiley_tdm_duplicate_sha256_of_#{dup_of}")
+                    rerouted += 1
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 rel = f"{paper['folder']}/{paper['filename']}"
                 self.state.mark_downloaded(paper["index"], "wiley_tdm", rel, sha, pages, f"wiley_tdm:{msg}")
                 self.emitter.record_landed(paper, saved, data, pages, True, f"wiley_tdm:{msg}")
@@ -928,8 +1074,13 @@ class ElsevierTDMChannel:
                             circuit_open = True
                             circuit_reason = "elsevier_tdm_1page_preview_fallback_to_browser"
                     continue
-                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 sha = hashlib.sha256(data).hexdigest()
+                dup_of = self.state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    self.state.reroute_paper(paper["index"], "elsevier", reason=f"elsevier_tdm_duplicate_sha256_of_#{dup_of}")
+                    rerouted += 1
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
                 rel = f"{paper['folder']}/{paper['filename']}"
                 self.state.mark_downloaded(paper["index"], "elsevier_tdm", rel, sha, pages, f"elsevier_tdm:{msg}")
                 self.emitter.record_landed(paper, saved, data, pages, True, f"elsevier_tdm:{msg}")

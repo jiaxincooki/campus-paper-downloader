@@ -214,7 +214,12 @@ def test_chinese_oa_channel_uses_domain_concurrency_and_honors_stop_event(tmp_pa
     """Bottleneck-7 & Bug-4: same domain runs concurrently according to spec.workers and stops on stop_event."""
     import time
 
-    cn_pdf = pdf_factory("基于改进遗传算法的车间调度\n王强，李磊\n摘要：调度算法。\n1 引言\n正文。")
+    cn_pdfs = {
+        f"/cims/paper_{i}.pdf": pdf_factory(
+            f"基于改进遗传算法的车间调度\n王强，李磊\n摘要：调度算法第{i}篇。\n1 引言\n正文内容{i}。"
+        )
+        for i in range(1, 5)
+    }
     active = {"cur": 0, "max": 0}
     lock = threading.Lock()
 
@@ -226,11 +231,12 @@ def test_chinese_oa_channel_uses_domain_concurrency_and_honors_stop_event(tmp_pa
             time.sleep(0.15)
             with lock:
                 active["cur"] -= 1
+            body = cn_pdfs.get(self.path, cn_pdfs["/cims/paper_1.pdf"])
             self.send_response(200)
             self.send_header("Content-Type", "application/pdf")
-            self.send_header("Content-Length", str(len(cn_pdf)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(cn_pdf)
+            self.wfile.write(body)
 
         def log_message(self, fmt, *args):
             pass
