@@ -13,17 +13,33 @@ description: >-
   100% backward-compatible with v1.6 `serve` + Chrome DevTools MCP / Console modes.
 ---
 
-# Campus Paper Downloader (v2.0 Hybrid Engine + Streaming 10-Paper QA)
+# Campus Paper Downloader (v2.3 Discovery + Hybrid Engine + Streaming 10-Paper QA)
 
-Streamlined, compliant workflow for batch-downloading authentic publisher PDFs
-on a university campus network without disturbing the user's normal browsing,
-while strictly verifying every downloaded file across pages 1–3 via a streaming
-10-paper QA pipeline.
+Streamlined, compliant workflow for discovering and batch-downloading authentic
+publisher PDFs on a university campus network without disturbing the user's normal
+browsing, while strictly verifying every downloaded file across pages 1–3 via a
+streaming 10-paper QA pipeline.
 
-## Primary Workflow (v2.0 — Fastest & Default)
+## Primary Workflow (v2.3 — Fastest & Default)
 
-Use this **4-stage hybrid pipeline** by default whenever the user drops any task
-document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists):
+Use this **hybrid pipeline** by default whenever the user drops any task
+document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists),
+or asks to discover & download top-journal literature for a research topic without an existing list:
+
+0. **Stage 0 (Optional — Topic-Only Mode, No Input List) — Top-Journal Discovery + Parallel `flash` Abstract Screening**
+   - When the user gives a **research topic** (e.g., "last 10 years of top-journal 1D cutting stock algorithms") instead of a list:
+   - Run `campus_dl.py discover` to scan top-journal ISSN whitelists (`--preset or-ie` / `scheduling` / custom `--issns`) via Crossref + optional OpenAlex + OpenCitations/Semantic Scholar citation snowballing from classic seed DOIs + Semantic Scholar batch abstract enrichment, cross-checked against an existing `.bib` file (`--exclude-bib`):
+     ```powershell
+     uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" discover `
+       --queries "cutting stock,one-dimensional cutting,arc-flow,branch-and-price cutting" `
+       --preset or-ie `
+       --year-from 2016 --year-to 2026 `
+       --snowball-dois "10.1016/j.ejor.2016.04.030,10.1016/j.cor.2015.11.009" `
+       --exclude-bib "<OPTIONAL_EXISTING_REFERENCE_BIB>" `
+       --output-dir "<WORKSPACE>/.cache/discover"
+     ```
+   - Dispatch parallel `self` (`Model: "flash"`) subagents on 40–50 paper chunks of `candidates.json` to screen title + abstract (strictly exclude off-topic / wrong-dimension / false-positive keyword hits into `download_reports/excluded_candidates.csv`, and tag kept papers into clean research-direction folders + relevance tiers).
+   - Export the screened table (`.csv` + `.bib`) and feed the kept JSON into Stage 1 (`prepare-manifest`) so the user can confirm before launching `engine`.
 
 1. **Stage 1 — AI Normalizes Arbitrary Input -> Canonical `manifest.json`**
    - Read the user's input document (for clean structured `.docx`/`.csv`/`.xlsx`/`.txt`,
@@ -451,6 +467,11 @@ See `scripts/campus_dl.py --help` or `<subcommand> --help`. Every subcommand
 writes JSON/CSV/DOCX output to files and prints only concise progress lines to
 stdout:
 
+- `discover`: **v2.3 generic top-journal literature discovery** — scans top-journal ISSN
+  whitelists (`--preset or-ie` / `scheduling` / custom `--issns`) via Crossref + optional
+  OpenAlex (gracefully skips on 429) + OpenCitations/Semantic Scholar citation snowballing
+  (`--snowball-dois`) + Semantic Scholar batch abstract enrichment + `--exclude-bib` DOI
+  cross-check, outputting `candidates.json`, `candidates.csv`, and `discover_stats.json`.
 - `prepare-manifest`: Normalizes any AI-exported `.json` or `.docx`/`.csv`/`.xlsx`/`.txt`
   into canonical `.cache/manifest.json` (strips Founder PUA chars, routes Chinese OA vs CNKI,
   deduplicates filenames, and optionally reuses verified PDFs from `--local-library`).

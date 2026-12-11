@@ -34,6 +34,7 @@ from .config import (
     EXIT_OK,
     EXIT_QA_EARLY_STOP,
 )
+from .discover import JOURNAL_PRESETS, discover_papers
 from .http_channels import ChineseOAPortalChannel, OpenAlexOAChannel, SpringerDirectChannel
 from .manifest import normalize_manifest, reuse_from_local_libraries
 from .qa_batch import (
@@ -438,6 +439,57 @@ def cmd_launch_chrome(args: argparse.Namespace) -> None:
     print(json.dumps(info, ensure_ascii=False))
 
 
+def cmd_discover(args: argparse.Namespace) -> None:
+    issn_map: dict[str, str] = {}
+    if args.preset:
+        preset_key = args.preset.strip().lower()
+        if preset_key not in JOURNAL_PRESETS:
+            raise RuntimeError(f"Unknown preset '{preset_key}'. Available: {', '.join(sorted(JOURNAL_PRESETS))}")
+        issn_map.update(JOURNAL_PRESETS[preset_key])
+    if args.issns:
+        for tok in args.issns.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                issn, abbr = tok.split(":", 1)
+                issn_map[issn.strip()] = abbr.strip()
+            else:
+                issn_map[tok] = tok
+    if not issn_map:
+        issn_map.update(JOURNAL_PRESETS["or-ie"])
+
+    queries = [q.strip() for q in (args.queries or "").split(",") if q.strip()]
+    snowball = [d.strip() for d in (args.snowball_dois or "").split(",") if d.strip()]
+    if not queries and not snowball:
+        raise RuntimeError("Provide at least one of --queries or --snowball-dois.")
+
+    out_dir = Path(args.output_dir)
+    bib_path = Path(args.exclude_bib) if args.exclude_bib else None
+    res = discover_papers(
+        queries=queries,
+        issn_map=issn_map,
+        year_from=args.year_from,
+        year_to=args.year_to,
+        output_dir=out_dir,
+        snowball_dois=snowball,
+        existing_bib=bib_path,
+        mailto=args.mailto,
+        openalex_api_key=args.openalex_key,
+        broad_query=args.broad,
+        rows_per_query=args.rows_per_query,
+        enable_openalex=not args.skip_openalex,
+        enable_s2_enrich=not args.skip_s2_enrich,
+    )
+    st = res["stats"]
+    print(
+        f"Success! Discovered {st['total_candidates']} unique papers ({args.year_from}-{args.year_to}) -> {out_dir}\n"
+        f"  New (not in bib): {st['new_not_in_bib']} | In existing bib: {st['in_existing_bib']} | With abstract: {st['with_abstract']}\n"
+        f"  By source: {st['by_source']}\n"
+        f"  By journal: {st['by_journal']}"
+    )
+
+
 def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     """Attach v2.0 subcommands cleanly to campus_dl.py's argument parser."""
     p_prep = sub.add_parser(
@@ -516,6 +568,29 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     p_lc.add_argument("--profile-dir", default="", help="Optional custom user-data-dir")
     p_lc.add_argument("--url", default="https://www.sciencedirect.com/", help="Initial URL to open")
 
+    p_disc = sub.add_parser(
+        "discover",
+        help="Discover top-journal papers by ISSN preset + queries + citation snowballing -> candidates.json/csv",
+    )
+    p_disc.add_argument(
+        "--preset",
+        default="or-ie",
+        help=f"Built-in top-journal ISSN preset ({', '.join(sorted(JOURNAL_PRESETS))}; default: or-ie)",
+    )
+    p_disc.add_argument("--issns", default="", help="Optional extra/custom ISSNs as 'ISSN:ABBR,ISSN2:ABBR2'")
+    p_disc.add_argument("--queries", default="", help="Comma-separated search phrases (e.g. 'cutting stock,skiving stock')")
+    p_disc.add_argument("--snowball-dois", default="", help="Comma-separated seed DOIs for citation snowballing")
+    p_disc.add_argument("--year-from", type=int, default=2016, help="Start publication year (default: 2016)")
+    p_disc.add_argument("--year-to", type=int, default=2026, help="End publication year (default: 2026)")
+    p_disc.add_argument("--output-dir", required=True, help="Output directory for candidates.json/csv/stats")
+    p_disc.add_argument("--exclude-bib", default="", help="Optional existing .bib file to tag already-cited DOIs")
+    p_disc.add_argument("--broad", action="store_true", help="Use Crossref query.bibliographic instead of query.title")
+    p_disc.add_argument("--rows-per-query", type=int, default=100, help="Max rows per ISSN/query (default: 100)")
+    p_disc.add_argument("--openalex-key", default="", help="Optional OpenAlex API key")
+    p_disc.add_argument("--skip-openalex", action="store_true", help="Skip OpenAlex and query Crossref + snowball directly")
+    p_disc.add_argument("--skip-s2-enrich", action="store_true", help="Skip Semantic Scholar batch abstract enrichment")
+    p_disc.add_argument("--mailto", default="campus-paper-downloader@example.org", help="Polite pool contact email")
+
     return {
         "prepare-manifest": cmd_prepare_manifest,
         "engine": cmd_engine,
@@ -523,4 +598,5 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
         "qa-verdict": cmd_qa_verdict,
         "resume": cmd_resume,
         "launch-chrome": cmd_launch_chrome,
+        "discover": cmd_discover,
     }

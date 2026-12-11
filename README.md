@@ -1,7 +1,7 @@
-# 校园网正版论文批量下载工具与 Skill 使用教程（v2.0）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v2.3）
 
-这是一套完全通用、不限高校、零个人隐私硬编码的**校园网批量下载正版论文工作流**。
-v2.0 全新升级为 **“AI 智能体标准化 + 固定 Python 双轨高速引擎（Playwright CDP 直连本机 Chrome）+ 每 10 篇 `flash` 子智能体流式质检”** 架构，同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均走各出版社对高校校园网开放的官方通道，并对每篇 PDF 自动执行**前三页正文（标题 + 作者 + 页数）+ SHA-256 查重严格校验**，杜绝下错文章、混入 PPT 或空壳文件。
+这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊检索 + 批量高速下载 + 流式质检”工作流**。
+v2.3 升级为 **“无清单顶刊召回（`campus_dl.py discover` + 并行 `flash` 摘要精筛）→ AI 标准化清单 → 固定 Python 双轨高速引擎（Playwright CDP 直连日常 Chrome）→ 每 10 篇 `flash` 子智能体流式质检”** 架构，同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均走各出版社对高校校园网开放的官方通道，并对每篇 PDF 自动执行**前三页正文（标题 + 作者 + 页数）+ SHA-256 查重严格校验**，杜绝下错文章、混入 PPT 或空壳文件。
 
 ---
 
@@ -13,8 +13,8 @@ campus-paper-downloader/
 ├── SKILL.md                          # AI Agent 技能说明书（v2.0 混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
 ├── README.md                         # 本文件：使用指南与各出版商实测配额参考
 ├── scripts/
-│   ├── campus_dl.py                  # 主入口 CLI（v2.0: prepare-manifest / engine / qa-next / qa-verdict；保留全部 v1.6 子命令）
-│   └── runner/                       # v2.0 双轨自动化引擎（HTTP 并发 + Playwright CDP 直连 Chrome 3MiB 分片 + 冷却轮转 + 10 篇流式质检包）
+│   ├── campus_dl.py                  # 主入口 CLI（v2.3: discover / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
+│   └── runner/                       # v2.3 模块化引擎（discover 顶刊召回 + HTTP 并发 + Playwright CDP 直连 Chrome 3MiB 分片 + 冷却轮转 + 10 篇流式质检包）
 ├── tests/                            # 自动化单元与端到端集成测试套件（pytest）
 ├── docs/superpowers/                 # v2.0 设计规格书与实施计划
 └── references/
@@ -38,6 +38,16 @@ campus-paper-downloader/
 # 1. 在你日常使用的主 Chrome 开启远程调试（二选一）：
 #    - Chrome 136+：地址栏打开 chrome://inspect/#remote-debugging 勾选开启（配合 --keep-alive-on-block 全程最多只点 1 次允许）
 #    - 通用方式：桌面快捷方式加 --remote-debugging-port=9222
+
+# 可选（无清单模式）：按领域关键词 + 顶刊 ISSN 预设 + 经典论文施引滚雪球自动生成候选池
+uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
+  python "D:\Dev\Workspace\campus-paper-downloader\scripts\campus_dl.py" discover `
+  --queries "cutting stock,one-dimensional cutting,arc-flow,branch-and-price cutting" `
+  --preset or-ie `
+  --year-from 2016 --year-to 2026 `
+  --snowball-dois "10.1016/j.ejor.2016.04.030,10.1016/j.cor.2015.11.009" `
+  --exclude-bib "D:\Dev\Workspace\毕设bpc\thesis\references\reference.bib" `
+  --output-dir ".\.cache\discover"
 
 # 2. 在任务文件夹执行一条命令从头跑到尾（--interactive 遇验证码会直接跳转验证页并切前台，点完回车自动复位继续）：
 uv run --project "D:\Dev\Workspace\campus-paper-downloader" `
