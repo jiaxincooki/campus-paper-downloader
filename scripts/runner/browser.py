@@ -327,6 +327,8 @@ class PlaywrightCDPClient:
         self._owned_tabs.add(key)
 
     def bring_to_front(self, key: str) -> None:
+        # Preserve foregrounded tabs on close() so users can complete human verification/CAPTCHA
+        self._owned_tabs.discard(key)
         page = self._tabs.get(key)
         if page is not None:
             try:

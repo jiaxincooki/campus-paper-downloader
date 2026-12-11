@@ -436,3 +436,99 @@ def test_elsevier_403_cpe00001_enters_cooldown_while_plain_403_blocks_human(tmp_
     assert res2["stop_kind"] == "blocked_human"
     assert "elsevier" in fb.foregrounded
 
+
+def test_elsevier_and_ieee_accept_index_keyed_maps_from_resolve_cli(tmp_path: Path, pdf_factory, zip_factory):
+    pdf1 = pdf_factory("Energy Constrained Single Machine Scheduling\nAuthor: Renjie Yu")
+    pdf2 = pdf_factory("Multi Objective Optimization Cross Workshop\nAuthor: Qiang Cheng")
+    zip_bytes = zip_factory([("S0360835226007059.pdf", pdf1), ("S0360835224006296.pdf", pdf2)])
+
+    def els_handler(key, url, method, headers, body):
+        if "/pdf-token" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=b'{"token":"T_IDX"}')
+        if "/sdfe/pdf/download" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=zip_bytes)
+        raise AssertionError(url)
+
+    els_papers = [
+        {
+            "index": 2,
+            "title": "Energy Constrained Single Machine Scheduling",
+            "authors": "Renjie Yu",
+            "doi": "10.1016/j.cie.2026.112504",
+            "folder": "CAIE",
+            "filename": "p2.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        },
+        {
+            "index": 3,
+            "title": "Multi Objective Optimization Cross Workshop",
+            "authors": "Qiang Cheng",
+            "doi": "10.1016/j.cie.2024.110508",
+            "folder": "CAIE",
+            "filename": "p3.pdf",
+            "publisher": "elsevier",
+            "lang": "en",
+        },
+    ]
+    (tmp_path / "CAIE").mkdir()
+    state = RunState.load_or_init(tmp_path, els_papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+    # resolve-pii writes index-keyed JSON: {"2": "S...", "3": "S..."}
+    res_els = run_elsevier_batch(
+        browser=FakeBrowserClient(els_handler),
+        papers=els_papers,
+        pii_map={"2": "S0360835226007059", "3": "S0360835224006296"},
+        workspace=tmp_path,
+        state=state,
+        emitter=emitter,
+        pause_seconds=0.0,
+    )
+    assert res_els["downloaded"] == 2
+    assert (tmp_path / "CAIE" / "p2.pdf").exists()
+    assert (tmp_path / "CAIE" / "p3.pdf").exists()
+
+    pdf_ieee = pdf_factory("Automated Scheduling in IEEE TASE\nAuthor: Wei Zhang")
+
+    def ieee_handler(key, url, method, headers, body):
+        if "arnumber=998877" in url and "stamp.jsp" in url:
+            return BrowserFetchResult(
+                ok=True,
+                status=200,
+                url=url,
+                body_bytes=b'<html><iframe src="/stampPDF/getPDF.jsp?arnumber=998877&ref=abc"></iframe></html>',
+            )
+        if "getPDF.jsp" in url:
+            return BrowserFetchResult(ok=True, status=200, url=url, body_bytes=pdf_ieee)
+        raise AssertionError(url)
+
+    ieee_papers = [
+        {
+            "index": 7,
+            "title": "Automated Scheduling in IEEE TASE",
+            "authors": "Wei Zhang",
+            "doi": "10.1109/TASE.2025.998877",
+            "folder": "TASE",
+            "filename": "t7.pdf",
+            "publisher": "ieee",
+            "lang": "en",
+        }
+    ]
+    (tmp_path / "TASE").mkdir()
+    state2 = RunState.load_or_init(tmp_path / "sub", ieee_papers)
+    emitter2 = BatchEmitter(tmp_path / "sub", state2, batch_size=10)
+    (tmp_path / "sub" / "TASE").mkdir(parents=True)
+    # resolve-ieee writes index-keyed JSON: {"7": "998877"}
+    res_ieee = run_ieee_batch(
+        browser=FakeBrowserClient(ieee_handler),
+        papers=ieee_papers,
+        ieee_map={"7": "998877"},
+        workspace=tmp_path / "sub",
+        state=state2,
+        emitter=emitter2,
+        pause_seconds=0.0,
+    )
+    assert res_ieee["downloaded"] == 1
+    assert (tmp_path / "sub" / "TASE" / "t7.pdf").exists()
+
+

@@ -113,7 +113,15 @@ def _ensure_elsevier_piis(
             existing = {}
     if skip_resolve:
         return existing
-    need = [p for p in papers if p.get("publisher") == "elsevier" and p.get("doi") and p["doi"] not in existing]
+    need = [
+        p
+        for p in papers
+        if p.get("publisher") == "elsevier"
+        and p.get("doi")
+        and str(p.get("index", "")) not in existing
+        and p["doi"] not in existing
+        and p["doi"].strip().lower() not in existing
+    ]
     if not need:
         return existing
     ns = argparse.Namespace(
@@ -143,7 +151,15 @@ def _ensure_ieee_arnumbers(
             existing = {}
     if skip_resolve:
         return existing
-    need = [p for p in papers if p.get("publisher") == "ieee" and p.get("doi") and p["doi"] not in existing]
+    need = [
+        p
+        for p in papers
+        if p.get("publisher") == "ieee"
+        and p.get("doi")
+        and str(p.get("index", "")) not in existing
+        and p["doi"] not in existing
+        and p["doi"].strip().lower() not in existing
+    ]
     if not need:
         return existing
     ns = argparse.Namespace(

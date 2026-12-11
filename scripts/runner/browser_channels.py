@@ -40,6 +40,21 @@ def _is_challenge(status: int, preview: str) -> bool:
     return bool(CHALLENGE_RE.search(preview or ""))
 
 
+def _lookup_paper_id(id_map: dict[str, str], paper: dict[str, Any]) -> str:
+    """Lookup resolved PII/arnumber supporting both index-keyed (resolve-pii/ieee) and DOI-keyed maps."""
+    idx = paper.get("index")
+    if idx is not None:
+        val = id_map.get(str(idx), "")
+        if val:
+            return val
+    doi = (paper.get("doi") or "").strip()
+    if doi:
+        val = id_map.get(doi) or id_map.get(doi.lower(), "")
+        if val:
+            return val
+    return ""
+
+
 def run_elsevier_batch(
     browser: BrowserClient,
     papers: list[dict[str, Any]],
@@ -57,13 +72,13 @@ def run_elsevier_batch(
     max_win = max_per_window if max_per_window is not None else quota.max_per_window
     pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
 
-    ready_items = [p for p in papers if pii_map.get(p.get("doi", ""))]
+    ready_items = [p for p in papers if _lookup_paper_id(pii_map, p)]
     if not ready_items:
         return {"downloaded": 0, "stop_kind": "done", "reason": "no_resolved_piis"}
 
     browser.ensure_tab("elsevier", quota.origin_url, background=True)
     papers_by_idx = {int(p["index"]): p for p in ready_items}
-    idx_by_pii = {pii_map[p["doi"]].upper(): int(p["index"]) for p in ready_items}
+    idx_by_pii = {_lookup_paper_id(pii_map, p).upper(): int(p["index"]) for p in ready_items}
     all_piis = list(pii_map.values())
 
     target = ready_items[:max_win]
@@ -74,7 +89,7 @@ def run_elsevier_batch(
             return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
 
         chunk = target[i : i + b_size]
-        send_piis = [pii_map[p["doi"]] for p in chunk]
+        send_piis = [_lookup_paper_id(pii_map, p) for p in chunk]
         # ScienceDirect /sdfe/pdf/download rejects single-PII ZIP requests with 403 -> pair with helper PII
         if len(send_piis) == 1:
             helper = next((x for x in all_piis if x != send_piis[0]), "")
@@ -311,7 +326,7 @@ def run_ieee_batch(
     """Two-step IEEE Xplore downloader enforcing max 10 articles per 18-minute window."""
     quota = PUBLISHER_QUOTAS["ieee"]
     pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
-    ready_items = [p for p in papers if ieee_map.get(p.get("doi", ""))]
+    ready_items = [p for p in papers if _lookup_paper_id(ieee_map, p)]
     if not ready_items:
         return {"downloaded": 0, "stop_kind": "done", "reason": "no_ieee_arnumbers"}
 
@@ -322,7 +337,7 @@ def run_ieee_batch(
     for paper in window_items:
         if has_qa_stop_signal(workspace):
             return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
-        arn = ieee_map.get(paper["doi"], "")
+        arn = _lookup_paper_id(ieee_map, paper)
         r1 = browser.fetch_chunked(
             "ieee",
             f"https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber={arn}",
