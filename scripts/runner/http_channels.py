@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import shutil
@@ -458,7 +459,7 @@ class ChineseOAPortalChannel:
 
 
 class OpenAlexOAChannel:
-    """Polite OpenAlex lookup for legitimate OA author copies (e.g., unsubscribed INFORMS papers)."""
+    """Multi-source legal OA fallback (OpenAlex -> Optimization-Online -> HAL -> arXiv) for unsubscribed publishers."""
 
     def __init__(
         self,
@@ -469,6 +470,10 @@ class OpenAlexOAChannel:
         mailto: str = "campus-paper-downloader@example.org",
         pause_seconds: float = 0.2,
         stop_event: threading.Event | None = None,
+        opt_online_base: str = "https://optimization-online.org",
+        hal_base: str = "https://api.archives-ouvertes.fr",
+        arxiv_base: str = "https://export.arxiv.org",
+        enable_extra_repos: bool | None = None,
     ) -> None:
         self.workspace = workspace
         self.state = state
@@ -477,9 +482,27 @@ class OpenAlexOAChannel:
         self.mailto = mailto
         self.pause_seconds = pause_seconds
         self.stop_event = stop_event
+        self.opt_online_base = (opt_online_base or "").rstrip("/")
+        self.hal_base = (hal_base or "").rstrip("/")
+        self.arxiv_base = (arxiv_base or "").rstrip("/")
+        if enable_extra_repos is None:
+            is_local_mock = self.api_base.startswith(("http://127.0.0.1", "http://localhost"))
+            self.enable_extra_repos = not is_local_mock
+        else:
+            self.enable_extra_repos = bool(enable_extra_repos)
+        self._openalex_rate_limited = False
 
     def _should_stop(self) -> bool:
         return bool((self.stop_event and self.stop_event.is_set()) or has_qa_stop_signal(self.workspace))
+
+    @staticmethod
+    def _title_overlap(target_title: str, cand_title: str) -> float:
+        t_clean = re.sub(r"[^a-z0-9]+", " ", campus_dl.fold_ascii(target_title)).strip()
+        c_clean = re.sub(r"[^a-z0-9]+", " ", campus_dl.fold_ascii(cand_title)).strip()
+        words = [w for w in t_clean.split() if len(w) >= 4]
+        if not words or not c_clean:
+            return 0.0
+        return sum(1 for w in words if w in c_clean) / len(words)
 
     def _candidate_pdf_urls(self, work: dict[str, Any]) -> list[str]:
         urls: list[str] = []
@@ -492,65 +515,206 @@ class OpenAlexOAChannel:
                 urls.append(str(u))
         return urls
 
+    def _lookup_openalex_urls(self, paper: dict[str, Any]) -> list[str]:
+        doi = paper.get("doi") or ""
+        if not doi or not self.api_base or self._openalex_rate_limited:
+            return []
+        api_url = f"{self.api_base}/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+        try:
+            st, _, body = direct_http_get(
+                api_url,
+                headers={"User-Agent": f"campus-paper-downloader/3.0 (mailto:{self.mailto})"},
+                timeout=15.0,
+                wall_clock_deadline=25.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st in (403, 429):
+                self._openalex_rate_limited = True
+                return []
+            if st != 200:
+                return []
+            work = json.loads(body.decode("utf-8", errors="ignore"))
+            return self._candidate_pdf_urls(work)
+        except InterruptedError:
+            raise
+        except Exception:
+            return []
+
+    def _lookup_opt_online_urls(self, paper: dict[str, Any]) -> list[str]:
+        if not self.enable_extra_repos or not self.opt_online_base:
+            return []
+        title = paper.get("title") or ""
+        kws = [w for w in re.findall(r"[a-zA-Z0-9]+", campus_dl.fold_ascii(title)) if len(w) >= 4][:6]
+        if len(kws) < 2:
+            return []
+        url = f"{self.opt_online_base}/wp-json/wp/v2/posts?search={urllib.parse.quote(' '.join(kws))}&per_page=5"
+        try:
+            st, _, body = direct_http_get(
+                url,
+                headers={"User-Agent": f"campus-paper-downloader/3.0 (mailto:{self.mailto})"},
+                timeout=15.0,
+                wall_clock_deadline=25.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st != 200:
+                return []
+            posts = json.loads(body.decode("utf-8", errors="ignore"))
+            if not isinstance(posts, list):
+                return []
+            out: list[str] = []
+            for post in posts:
+                ptitle = html.unescape(str((post.get("title") or {}).get("rendered") or ""))
+                if self._title_overlap(title, ptitle) < 0.65:
+                    continue
+                content = str((post.get("content") or {}).get("rendered") or "")
+                for pdf_u in re.findall(r'https?://[^"\'<>\s]+\.pdf', content, re.IGNORECASE):
+                    if pdf_u not in out:
+                        out.append(pdf_u)
+            return out
+        except InterruptedError:
+            raise
+        except Exception:
+            return []
+
+    def _lookup_hal_urls(self, paper: dict[str, Any]) -> list[str]:
+        if not self.enable_extra_repos or not self.hal_base:
+            return []
+        title = paper.get("title") or ""
+        kws = [w for w in re.findall(r"[a-zA-Z0-9]+", campus_dl.fold_ascii(title)) if len(w) >= 4][:6]
+        if len(kws) < 2:
+            return []
+        q_expr = " AND ".join(kws)
+        url = (
+            f"{self.hal_base}/search/?q=title_t:({urllib.parse.quote(q_expr)})"
+            "&fl=title_s,fileMain_s&wt=json&rows=5"
+        )
+        try:
+            st, _, body = direct_http_get(
+                url,
+                headers={"User-Agent": f"campus-paper-downloader/3.0 (mailto:{self.mailto})"},
+                timeout=15.0,
+                wall_clock_deadline=25.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st != 200:
+                return []
+            docs = ((json.loads(body.decode("utf-8", errors="ignore")) or {}).get("response") or {}).get("docs") or []
+            out: list[str] = []
+            for doc in docs:
+                t_val = doc.get("title_s")
+                ctitle = " ".join(t_val) if isinstance(t_val, list) else str(t_val or "")
+                if self._title_overlap(title, ctitle) < 0.65:
+                    continue
+                fmain = str(doc.get("fileMain_s") or "").strip()
+                if fmain and fmain not in out:
+                    out.append(fmain)
+            return out
+        except InterruptedError:
+            raise
+        except Exception:
+            return []
+
+    def _lookup_arxiv_urls(self, paper: dict[str, Any]) -> list[str]:
+        if not self.enable_extra_repos or not self.arxiv_base:
+            return []
+        import xml.etree.ElementTree as ET
+
+        title = paper.get("title") or ""
+        kws = [w for w in re.findall(r"[a-zA-Z0-9]+", campus_dl.fold_ascii(title)) if len(w) >= 5][:3]
+        if not kws:
+            return []
+        first_auth = (paper.get("authors") or "").split(";")[0].strip().split()
+        q_parts = [f"all:{w}" for w in kws]
+        if first_auth:
+            surname = re.sub(r"[^a-zA-Z]", "", campus_dl.fold_ascii(first_auth[-1]))
+            if len(surname) >= 3:
+                q_parts.insert(0, f"au:{surname}")
+        url = f"{self.arxiv_base}/api/query?search_query={urllib.parse.quote(' AND '.join(q_parts))}&max_results=5"
+        try:
+            st, _, body = direct_http_get(
+                url,
+                headers={"User-Agent": f"campus-paper-downloader/3.0 (mailto:{self.mailto})"},
+                timeout=15.0,
+                wall_clock_deadline=25.0,
+                bypass_proxy=False,
+                allow_curl_fallback=False,
+                stop_event=self.stop_event,
+            )
+            if st != 200:
+                return []
+            root = ET.fromstring(body)
+            ns = {"a": "http://www.w3.org/2005/Atom"}
+            out: list[str] = []
+            for entry in root.findall("a:entry", ns):
+                et = " ".join((entry.findtext("a:title", "", ns) or "").split())
+                aid = (entry.findtext("a:id", "", ns) or "").strip()
+                if self._title_overlap(title, et) >= 0.65 and "/abs/" in aid:
+                    pdf_u = aid.replace("/abs/", "/pdf/") + ".pdf"
+                    if pdf_u not in out:
+                        out.append(pdf_u)
+            return out
+        except InterruptedError:
+            raise
+        except Exception:
+            return []
+
+    def _try_download_candidates(self, paper: dict[str, Any], source_tag: str, urls: list[str]) -> bool:
+        for pdf_url in urls:
+            if self._should_stop():
+                return False
+            try:
+                pst, _, data = direct_http_get(
+                    pdf_url,
+                    timeout=20.0,
+                    wall_clock_deadline=60.0,
+                    bypass_proxy=False,
+                    allow_curl_fallback=False,
+                    stop_event=self.stop_event,
+                )
+                if pst != 200 or b"%PDF-" not in data[:1024]:
+                    continue
+                ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
+                if not ok:
+                    continue
+                saved = campus_dl.save_atomic(self.workspace, paper, data)
+                sha = hashlib.sha256(data).hexdigest()
+                rel = f"{paper['folder']}/{paper['filename']}"
+                self.state.mark_downloaded(paper["index"], "openalex_oa", rel, sha, pages, f"{source_tag}:{msg}")
+                self.emitter.record_landed(paper, saved, data, pages, True, f"{source_tag}:{msg}")
+                return True
+            except InterruptedError:
+                raise
+            except Exception:
+                continue
+        return False
+
     def run(self, papers: list[dict[str, Any]]) -> dict[str, Any]:
         downloaded = 0
         unavailable = 0
         for paper in papers:
             if self._should_stop():
                 break
-            doi = paper.get("doi") or ""
-            if not doi:
-                self.state.mark_unavailable(paper["index"], "openalex_no_doi")
-                unavailable += 1
-                continue
-
-            api_url = f"{self.api_base}/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
             try:
-                st, _, body = direct_http_get(
-                    api_url,
-                    headers={"User-Agent": f"campus-paper-downloader/2.2 (mailto:{self.mailto})"},
-                    timeout=15.0,
-                    wall_clock_deadline=30.0,
-                    bypass_proxy=False,
-                    allow_curl_fallback=False,
-                    stop_event=self.stop_event,
-                )
-                if st != 200:
-                    self.state.mark_unavailable(paper["index"], f"openalex_http_{st}")
-                    unavailable += 1
-                    continue
-                work = json.loads(body.decode("utf-8", errors="ignore"))
-                candidates = self._candidate_pdf_urls(work)
                 got = False
-                for pdf_url in candidates:
+                for source_tag, lookup in (
+                    ("oa", self._lookup_openalex_urls),
+                    ("opt_online", self._lookup_opt_online_urls),
+                    ("hal", self._lookup_hal_urls),
+                    ("arxiv", self._lookup_arxiv_urls),
+                ):
                     if self._should_stop():
                         break
-                    try:
-                        pst, _, data = direct_http_get(
-                            pdf_url,
-                            timeout=20.0,
-                            wall_clock_deadline=60.0,
-                            bypass_proxy=False,
-                            allow_curl_fallback=False,
-                            stop_event=self.stop_event,
-                        )
-                        if pst != 200 or b"%PDF-" not in data[:1024]:
-                            continue
-                        ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(data, paper)
-                        if not ok:
-                            continue
-                        saved = campus_dl.save_atomic(self.workspace, paper, data)
-                        sha = hashlib.sha256(data).hexdigest()
-                        rel = f"{paper['folder']}/{paper['filename']}"
-                        self.state.mark_downloaded(paper["index"], "openalex_oa", rel, sha, pages, f"oa:{msg}")
-                        self.emitter.record_landed(paper, saved, data, pages, True, f"oa:{msg}")
+                    urls = lookup(paper)
+                    if urls and self._try_download_candidates(paper, source_tag, urls):
                         downloaded += 1
                         got = True
                         break
-                    except InterruptedError:
-                        break
-                    except Exception:
-                        continue
                 if not got and not self._should_stop():
                     self.state.mark_unavailable(paper["index"], "no_verified_oa_copy")
                     unavailable += 1

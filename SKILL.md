@@ -1,26 +1,29 @@
 ---
 name: campus-paper-downloader
 description: >-
-  Batch-download authentic academic PDFs on a campus network from ANY task document
-  (.docx, .csv, .xlsx, .pdf reference lists, pasted text, or CNKI tasks) using the
-  v2.0 hybrid streaming pipeline: AI exports a canonical manifest.json, then runs
-  the deterministic dual-track Python engine (`campus_dl.py engine`, Playwright CDP
-  direct to the user's real Chrome with 3 MiB chunked WebSocket transfer—zero LNA
-  prompts, zero MCP frame crashes—running in parallel with pure-HTTP Springer /
-  Chinese official OA / OpenAlex workers) while a persistent `flash` QA subagent
-  checks every 10 landed PDFs via `qa-next` / `qa-verdict` (with automatic Page-1
-  PNG thumbnails for scanned PDFs, SHA-256 dedup, and early-stop quarantine).
-  100% backward-compatible with v1.6 `serve` + Chrome DevTools MCP / Console modes.
+  v3.0 end-to-end compliant academic literature discovery & batch-downloading skill
+  for university campus networks: supports BOTH topic-only mode (`campus_dl.py discover`
+  across 33+ top OR/IE journal ISSNs + citation snowballing + `.bib` dedup + parallel
+  `flash` semantic screening) AND any input document (.docx/.csv/.xlsx/.pdf/text),
+  driving a deterministic dual-track Python engine (`campus_dl.py engine`: Playwright
+  CDP direct to everyday Chrome 9222 with zero-duplicate `expect_page` tabs, 3 MiB
+  chunked WebSocket transfer, Hungarian optimal bipartite matching for Elsevier
+  25-PII ZIPs, Cloudflare Turnstile auto-detach + clean HTML challenge pages,
+  transient `http_0` retry, single-paper 403 OA rerouting, running in parallel with
+  pure-HTTP Springer / Chinese OA / 4-source legal OA waterfall [OpenAlex ->
+  Optimization-Online -> HAL -> arXiv]) paired with a persistent `flash` 10-paper
+  streaming QA auditor (`qa-next` / `qa-verdict` + Page-1 PNG visual check + SHA-256
+  dedup + early-stop quarantine). 100% backward-compatible with v1.6 `serve` mode.
 ---
 
-# Campus Paper Downloader (v2.3 Discovery + Hybrid Engine + Streaming 10-Paper QA)
+# Campus Paper Downloader (v3.0 Discovery + Dual-Track Engine + Streaming 10-Paper QA)
 
 Streamlined, compliant workflow for discovering and batch-downloading authentic
 publisher PDFs on a university campus network without disturbing the user's normal
 browsing, while strictly verifying every downloaded file across pages 1–3 via a
 streaming 10-paper QA pipeline.
 
-## Primary Workflow (v2.3 — Fastest & Default)
+## Primary Workflow (v3.0 — Fastest & Default)
 
 Use this **hybrid pipeline** by default whenever the user drops any task
 document (messy Word, Excel, CSV, PDF bibliography, pasted titles, or mixed CN/EN lists),
@@ -60,8 +63,8 @@ or asks to discover & download top-journal literature for a research topic witho
    - **Single-Connection Everyday Chrome Rule (CRITICAL — uses standard everyday Chrome port 9222, prevents repeated remote-debugging popups)**:
      - **Always connect to the user's everyday desktop Chrome** (`--remote-debugging-port=9222` or Chrome 136+ `chrome://inspect/#remote-debugging` -> `DevToolsActivePort`). Do NOT launch a hidden second Chrome from an agent shell (on Windows, agent-spawned Chrome runs on an invisible WindowStation).
      - **DO NOT call `chrome-devtools` MCP tools** (like `list_pages` / `new_page`) when running `campus_dl.py engine` — mixing MCP and `engine` opens two separate WebSocket clients and causes extra Chrome 136+ approval prompts!
-     - **Always pass `--keep-alive-on-block`** to `engine` so the single approved CDP connection stays alive across Cloudflare/CNKI verifications (when blocked, the engine navigates that tab directly to the challenge URL so the user immediately sees the checkbox/puzzle; after the user confirms, run `campus_dl.py resume --workspace <WORKSPACE>` to reset the tab back to origin and resume in-place with **zero** reconnect popups!).
-     - **Zero C-drive downloads for CNKI**: `run_cnki_batch` automatically redirects Chrome's download directory via CDP `Browser.setDownloadBehavior` into `<WORKSPACE>/.cache/cnki_downloads` during CNKI runs and restores the user's default browser download setting in `finally:`.
+     - **Always pass `--keep-alive-on-block`** to `engine` so the single approved CDP connection stays alive across session-refresh or CNKI puzzle blocks (`elsevier`, `cnki`): after the user confirms, run `campus_dl.py resume --workspace <WORKSPACE>` to reset the tab back to origin and resume in-place with **zero** reconnect popups! For **Cloudflare Turnstile** channels (`tf`, `wiley`), v3.0 automatically navigates to the clean HTML article page (`/doi/full/{doi}` or `/doi/{doi}`), finishes any other ready browser channels first, and cleanly **detaches Playwright CDP (`exit 42`)** so Chrome's automation banner disappears and Turnstile passes in seconds without spinning forever; on restart, `engine` automatically resets stale `blocked_human` channels to `ready`.
+     - **Zero duplicate tabs & zero C-drive downloads**: `_create_background_page` uses Playwright's native `context.expect_page()` + orphan target cleanup (never blocking `time.sleep`), so each publisher opens at most 1 quiet background tab; `run_cnki_batch` redirects Chrome's download directory via CDP `Browser.setDownloadBehavior` into `<WORKSPACE>/.cache/cnki_downloads` and restores the user's default browser setting in `finally:`.
    - Start the deterministic Python engine (`campus_dl.py engine`) in background:
      ```powershell
      uv run --project "<SKILL_DIR>" python -u "<SKILL_DIR>/scripts/campus_dl.py" engine `
@@ -70,17 +73,21 @@ or asks to discover & download top-journal literature for a research topic witho
        --batch-size 10 `
        --keep-alive-on-block
      ```
-     - **Why this beats turn-by-turn MCP scripting**: Connects directly to the user's
+     - **Why v3.0 beats turn-by-turn MCP scripting**: Connects directly to the user's
        everyday desktop Chrome via Playwright CDP (`127.0.0.1:9222` or Chrome 136+
        `DevToolsActivePort`, **never downloads Chromium**), transfers Elsevier 25-PII
        ZIPs & PDFs over CDP WebSocket in 3 MiB slices (**eliminating Chrome 142+ LNA
-       prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**), runs pure-HTTP
-       channels (`springer`, domain-concurrent `cn_oa`, `openalex_oa`) in parallel with
-       single-owner Chrome channels ordered cooldown-first (`ieee` -> `informs` ->
-       `elsevier` -> `tf` -> `wiley` -> `sage` -> `cnki` with CNKI title-search fallback),
-       recovers automatically from Playwright `Execution context was destroyed` errors,
-       isolates single-channel errors so other publishers keep running, backfills any
-       orphan pending PDFs on restart, uses cross-process locked state merging, and
+       prompts, MCP 8 MB frame crashes, and Node.js/`serve` overhead**), assigns multi-PDF
+       Elsevier ZIP entries via **exact Hungarian maximum-weight bipartite matching**
+       (PII + DOI + Page-1 title LCS anchors prevent same-author title-overlap swaps!),
+       runs pure-HTTP channels (`springer`, domain-concurrent `cn_oa`, and the 4-source
+       legal OA waterfall `OpenAlex -> Optimization-Online -> HAL -> arXiv`) in parallel
+       with single-owner Chrome channels ordered cooldown-first (`ieee` -> `informs` ->
+       `elsevier` -> `tf` -> `wiley` -> `sage` -> `cnki`, including Wiley-Blackwell
+       `10.1111/*` & legacy JORS `10.1057/*` routing, single-paper 403 OA rerouting, and
+       transient `http_0` backoff retry), recovers automatically from Playwright
+       `Execution context was destroyed` errors, isolates single-channel errors, backfills
+       any orphan pending PDFs on restart, uses cross-process locked state merging, and
        emits an atomic QA batch packet `.cache/qa_batches/batch_NNN.json` every
        **10 landed PDFs** (flushing tail batches before any cooldown or block).
    - **Immediately in the same turn**, spawn 1 persistent `self` subagent with

@@ -884,6 +884,147 @@ class PDFVerifier:
             return best[1], best[2], best[3]
         return None, npages, f"unmatched_entry:{entry_name}"
 
+    @staticmethod
+    def _hungarian_max_weight(weights: list[list[float]]) -> list[tuple[int, int]]:
+        """Exact O(N^3) maximum-weight bipartite matching for N<=25 ZIP entries (zero external deps)."""
+        m = len(weights)
+        n = len(weights[0]) if m else 0
+        if m == 0 or n == 0:
+            return []
+        size = max(m, n)
+        max_w = max((weights[i][j] for i in range(m) for j in range(n)), default=0.0)
+        if max_w <= 0.0:
+            return []
+        # Build 1-indexed minimization cost matrix
+        cost = [[max_w + 1.0] * (size + 1) for _ in range(size + 1)]
+        for i in range(m):
+            for j in range(n):
+                cost[i + 1][j + 1] = (max_w + 1.0) - max(0.0, weights[i][j])
+
+        u = [0.0] * (size + 1)
+        v = [0.0] * (size + 1)
+        p = [0] * (size + 1)
+        way = [0] * (size + 1)
+        for i in range(1, size + 1):
+            p[0] = i
+            j0 = 0
+            minv = [float("inf")] * (size + 1)
+            used = [False] * (size + 1)
+            while True:
+                used[j0] = True
+                i0 = p[j0]
+                delta = float("inf")
+                j1 = 0
+                for j in range(1, size + 1):
+                    if not used[j]:
+                        cur = cost[i0][j] - u[i0] - v[j]
+                        if cur < minv[j]:
+                            minv[j] = cur
+                            way[j] = j0
+                        if minv[j] < delta:
+                            delta = minv[j]
+                            j1 = j
+                for j in range(size + 1):
+                    if used[j]:
+                        u[p[j]] += delta
+                        v[j] -= delta
+                    else:
+                        minv[j] -= delta
+                j0 = j1
+                if p[j0] == 0:
+                    break
+            while True:
+                j1 = way[j0]
+                p[j0] = p[j1]
+                j0 = j1
+                if j0 == 0:
+                    break
+
+        pairs: list[tuple[int, int]] = []
+        for j in range(1, size + 1):
+            i = p[j]
+            if 1 <= i <= m and 1 <= j <= n and weights[i - 1][j - 1] > 0.0:
+                pairs.append((i - 1, j - 1))
+        return pairs
+
+    @classmethod
+    def match_zip_entries_optimal(
+        cls,
+        entries: list[tuple[str, bytes]],
+        candidate_indices: list[int],
+        papers_by_idx: dict[int, dict[str, Any]],
+        idx_by_pii: dict[str, int],
+    ) -> list[tuple[dict[str, Any], bytes, int, str]]:
+        """Globally match all PDFs in a multi-article ZIP via maximum-weight bipartite matching (prevents same-author swaps)."""
+        cands = [idx for idx in candidate_indices if idx in papers_by_idx]
+        if not entries or not cands:
+            return []
+
+        parsed: list[tuple[str, bytes, int, str, str, str]] = []
+        for ename, pdf_bytes in entries:
+            if not pdf_bytes or len(pdf_bytes) < 15_000 or b"%PDF-" not in pdf_bytes[:1024]:
+                continue
+            try:
+                npages, p1, low = cls._extract_pages_split(pdf_bytes, max_pages=3)
+            except Exception:
+                mu = cls._extract_pages_split_pymupdf(pdf_bytes, max_pages=3)
+                if mu is None:
+                    continue
+                npages, p1, low = mu
+            if npages < 2:
+                continue
+            m_pii = re.search(r"(S[0-9A-Z]{10,})", ename.upper())
+            pii_hit = m_pii.group(1) if m_pii else ""
+            parsed.append((ename, pdf_bytes, npages, p1, low, pii_hit))
+
+        if not parsed:
+            return []
+
+        m, n = len(parsed), len(cands)
+        weights = [[0.0] * n for _ in range(m)]
+        msgs: dict[tuple[int, int], str] = {}
+
+        for ei, (ename, _, npages, p1, low, pii_hit) in enumerate(parsed):
+            ename_words = set(re.findall(r"[a-z0-9]{4,}", fold_ascii(ename)))
+            p1_head = re.sub(r"[^a-z0-9]+", " ", fold_ascii(p1[:1500])).strip()
+            for cj, idx in enumerate(cands):
+                paper = papers_by_idx[idx]
+                ok, score, detail = cls.score_text(low, paper, page1_text=p1)
+                if not ok:
+                    continue
+                total = float(score)
+                tag = "content_match"
+                # 1. Exact PII in ZIP entry filename -> dominant anchor
+                if pii_hit and idx_by_pii.get(pii_hit) == idx:
+                    total += 100.0
+                    tag = "pii_match"
+                # 2. Exact DOI printed in pages 1-3 -> decisive disambiguator for same-author pairs
+                doi = (paper.get("doi") or "").strip().lower()
+                if doi and doi in low:
+                    total += 80.0
+                    tag = "doi_match" if tag == "content_match" else tag
+                # 3. Contiguous Page-1 title similarity (separates title vs Related Work citations)
+                t_clean = re.sub(r"[^a-z0-9]+", " ", fold_ascii(paper.get("title") or "")).strip()
+                if t_clean and p1_head:
+                    lcs = difflib.SequenceMatcher(None, t_clean, p1_head, autojunk=False).find_longest_match(
+                        0, len(t_clean), 0, len(p1_head)
+                    )
+                    total += 4.0 * (lcs.size / max(1, len(t_clean)))
+                # 4. Entry filename word overlap
+                t_words = set(re.findall(r"[a-z0-9]{4,}", fold_ascii(paper.get("title") or "")))
+                total += 0.5 * (len(ename_words & t_words) / max(1, len(ename_words)))
+
+                weights[ei][cj] = total
+                msgs[(ei, cj)] = f"{tag}:ok({detail})"
+
+        assignments = cls._hungarian_max_weight(weights)
+        matched: list[tuple[dict[str, Any], bytes, int, str]] = []
+        for ei, cj in assignments:
+            _, pdf_bytes, npages, _, _, _ = parsed[ei]
+            paper = papers_by_idx[cands[cj]]
+            matched.append((paper, pdf_bytes, npages, msgs[(ei, cj)]))
+        return matched
+
 
 # ---------------------------------------------------------------------------
 # Module 4: Localhost-Only (127.0.0.1) Verified PDF/ZIP Receiver Server

@@ -64,10 +64,10 @@ PUBLISHER_QUOTAS: dict[str, PublisherQuota] = {
         origin_url="https://onlinelibrary.wiley.com/",
         max_per_window=300,
         batch_size=1,
-        pause_seconds=1.0,
+        pause_seconds=1.5,
         cooldown_seconds=15 * 60,
         workers=1,
-        timeout_ms=25_000,
+        timeout_ms=30_000,
     ),
     "ieee": PublisherQuota(
         name="ieee",

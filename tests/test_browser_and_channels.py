@@ -310,8 +310,9 @@ def test_tf_cloudflare_brings_tab_to_front_and_blocks_human(tmp_path: Path):
 
     res = run_tf_batch(browser=browser, papers=papers, workspace=tmp_path, state=state, emitter=emitter, pause_seconds=0.0)
     assert res["stop_kind"] == "blocked_human"
+    assert res["detach_cdp"] is True
     assert "tf" in browser.foregrounded
-    assert browser.challenge_urls == [("tf", "https://www.tandfonline.com/doi/pdf/10.1080/00207543.2024.11111?download=true")]
+    assert browser.challenge_urls == [("tf", "https://www.tandfonline.com/doi/full/10.1080/00207543.2024.11111")]
 
 
 def test_informs_403_probe_reroutes_all_to_openalex_oa(tmp_path: Path):

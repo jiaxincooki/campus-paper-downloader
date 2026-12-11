@@ -197,23 +197,25 @@ def run_elsevier_batch(
             }
 
         remaining_candidates = list(wanted_indices)
+        zip_entries: list[tuple[str, bytes]] = []
         with zf:
             for info in zf.infolist():
                 if info.is_dir() or not info.filename.lower().endswith(".pdf"):
                     continue
-                pdf_bytes = zf.read(info)
-                paper, pages, msg = campus_dl.PDFVerifier.match_zip_entry(
-                    pdf_bytes, info.filename, remaining_candidates, papers_by_idx, idx_by_pii
-                )
-                if paper is not None:
-                    saved = campus_dl.save_atomic(workspace, paper, pdf_bytes)
-                    sha = hashlib.sha256(pdf_bytes).hexdigest()
-                    rel = f"{paper['folder']}/{paper['filename']}"
-                    state.mark_downloaded(paper["index"], "elsevier", rel, sha, pages, msg)
-                    emitter.record_landed(paper, saved, pdf_bytes, pages, True, msg)
-                    downloaded += 1
-                    if int(paper["index"]) in remaining_candidates:
-                        remaining_candidates.remove(int(paper["index"]))
+                zip_entries.append((info.filename, zf.read(info)))
+
+        optimal_matches = campus_dl.PDFVerifier.match_zip_entries_optimal(
+            zip_entries, remaining_candidates, papers_by_idx, idx_by_pii
+        )
+        for paper, pdf_bytes, pages, msg in optimal_matches:
+            saved = campus_dl.save_atomic(workspace, paper, pdf_bytes)
+            sha = hashlib.sha256(pdf_bytes).hexdigest()
+            rel = f"{paper['folder']}/{paper['filename']}"
+            state.mark_downloaded(paper["index"], "elsevier", rel, sha, pages, msg)
+            emitter.record_landed(paper, saved, pdf_bytes, pages, True, msg)
+            downloaded += 1
+            if int(paper["index"]) in remaining_candidates:
+                remaining_candidates.remove(int(paper["index"]))
 
         for miss_idx in remaining_candidates:
             state.mark_failed(miss_idx, "elsevier_missing_from_zip")
@@ -237,11 +239,14 @@ def _run_direct_browser_pdf_channel(
     state: RunState,
     emitter: BatchEmitter,
     pause_seconds: float | None = None,
+    challenge_url_builder=None,
 ) -> dict[str, Any]:
     quota = PUBLISHER_QUOTAS[channel]
     pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
     browser.ensure_tab(channel, quota.origin_url, background=True)
     downloaded = 0
+    rerouted_oa = 0
+    is_turnstile_channel = channel in {"tf", "wiley"}
 
     for paper in papers:
         if has_qa_stop_signal(workspace):
@@ -253,9 +258,26 @@ def _run_direct_browser_pdf_channel(
 
         url = url_builder(doi)
         res = browser.fetch_chunked(channel, url, timeout_ms=quota.timeout_ms)
+        # Transient HTTP/2 reset or network hiccup (status=0): brief polite backoff & single retry
+        if not res.ok and res.status == 0:
+            if pause > 0:
+                time.sleep(min(2.5, max(1.5, pause)))
+            res = browser.fetch_chunked(channel, url, timeout_ms=quota.timeout_ms)
+
         if not res.ok:
+            # Single-paper 403 paywall (no Cloudflare markers) after session already succeeded -> reroute only this item!
+            if (
+                res.status == 403
+                and downloaded > 0
+                and not CHALLENGE_RE.search(res.text_preview or "")
+            ):
+                state.reroute_paper(paper["index"], "openalex_oa", reason=f"{channel}_single_403_no_access")
+                rerouted_oa += 1
+                if pause > 0:
+                    time.sleep(pause)
+                continue
             if _is_challenge(res.status, res.text_preview):
-                challenge_url = res.url or url
+                challenge_url = challenge_url_builder(doi) if challenge_url_builder else (res.url or url)
                 _escalate_challenge(browser, channel, challenge_url)
                 reason = f"{channel}_challenge_http_{res.status}"
                 state.set_channel_blocked_human(channel, reason, challenge_url)
@@ -264,11 +286,13 @@ def _run_direct_browser_pdf_channel(
                     "stop_kind": "blocked_human",
                     "reason": reason,
                     "tab_url": challenge_url,
+                    "detach_cdp": is_turnstile_channel,
                 }
-            state.mark_failed(paper["index"], f"http_{res.status}")
+            err_tag = f"http_0:{(res.error or 'fetch_err')[:100]}" if res.status == 0 else f"http_{res.status}"
+            state.mark_failed(paper["index"], err_tag)
         elif b"%PDF-" not in res.body_bytes[:1024]:
             if _is_challenge(200, res.text_preview):
-                challenge_url = res.url or url
+                challenge_url = challenge_url_builder(doi) if challenge_url_builder else (res.url or url)
                 _escalate_challenge(browser, channel, challenge_url)
                 reason = f"{channel}_cloudflare_html"
                 state.set_channel_blocked_human(channel, reason, challenge_url)
@@ -277,6 +301,7 @@ def _run_direct_browser_pdf_channel(
                     "stop_kind": "blocked_human",
                     "reason": reason,
                     "tab_url": challenge_url,
+                    "detach_cdp": is_turnstile_channel,
                 }
             state.mark_failed(paper["index"], "non_pdf_no_access")
         else:
@@ -294,7 +319,7 @@ def _run_direct_browser_pdf_channel(
         if pause > 0:
             time.sleep(pause)
 
-    return {"downloaded": downloaded, "stop_kind": "done"}
+    return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "done"}
 
 
 def run_tf_batch(
@@ -308,6 +333,7 @@ def run_tf_batch(
     return _run_direct_browser_pdf_channel(
         channel="tf",
         url_builder=lambda doi: f"https://www.tandfonline.com/doi/pdf/{doi}?download=true",
+        challenge_url_builder=lambda doi: f"https://www.tandfonline.com/doi/full/{doi}",
         browser=browser,
         papers=papers,
         workspace=workspace,
@@ -328,6 +354,7 @@ def run_wiley_batch(
     return _run_direct_browser_pdf_channel(
         channel="wiley",
         url_builder=lambda doi: f"https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
+        challenge_url_builder=lambda doi: f"https://onlinelibrary.wiley.com/doi/{doi}",
         browser=browser,
         papers=papers,
         workspace=workspace,

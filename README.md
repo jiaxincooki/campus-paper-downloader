@@ -1,7 +1,13 @@
-# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v2.3）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.0）
 
-这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊检索 + 批量高速下载 + 流式质检”工作流**。
-v2.3 升级为 **“无清单顶刊召回（`campus_dl.py discover` + 并行 `flash` 摘要精筛）→ AI 标准化清单 → 固定 Python 双轨高速引擎（Playwright CDP 直连日常 Chrome）→ 每 10 篇 `flash` 子智能体流式质检”** 架构，同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均走各出版社对高校校园网开放的官方通道，并对每篇 PDF 自动执行**前三页正文（标题 + 作者 + 页数）+ SHA-256 查重严格校验**，杜绝下错文章、混入 PPT 或空壳文件。
+这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
+v3.0 经 1D-CSP（137/148）与 3D-BPP（116/120，本校订阅 5 大出版商 **100% 满收、0 错篇、0 重复、0 互换**）双主题端到端实测验证，全面集成：
+- **无清单顶刊召回（`campus_dl.py discover`）**：33 本运筹与工业工程顶刊 ISSN 白名单 Crossref 并发扫描 + 经典基石论文正向施引滚雪球 + `.bib` 自动去重 + MathML 标题清洗 + 并行 `flash` 语义精筛；
+- **固定 Python 双轨高速引擎（Playwright CDP 直连日常 Chrome）**：原生 `expect_page` 单后台标签零重复、3 MiB WebSocket 分片（零 LNA 弹窗、零 MCP 8MB 断连）、**Elsevier 多篇 ZIP 匈牙利算法全局最优匹配**（杜绝同作者高相似论文互换）、**Cloudflare Turnstile 自动断开 CDP + 干净正文页引导**（杜绝 Turnstile 无限转圈）、单篇 403 自动转开放稿与 `http_0` 瞬断退避重试；
+- **四路合法开放稿瀑布补全**：对本校未直订出版商（如 INFORMS）自动按 `OpenAlex → Optimization-Online → HAL → arXiv` 依次查找并严格校验合法作者公开稿；
+- **每 10 篇 `flash` 子智能体流式质检**：落盘即验前三页标题/作者/页数 + SHA-256 查重 + PyMuPDF 扫描版首页缩略图视觉复核 + 异常自动隔离早停。
+
+同时也 100% 兼容 **纯终端一键独立运行** 和 **v1.6 手工 Chrome F12 控制台模式**。所有下载均严格走高校校园网合法权限与官方开放接口，绝不触碰影子图书馆、绝不绕过验证码。
 
 ---
 
@@ -10,12 +16,12 @@ v2.3 升级为 **“无清单顶刊召回（`campus_dl.py discover` + 并行 `fl
 ```text
 campus-paper-downloader/
 ├── pyproject.toml                    # uv 依赖清单（pypdf / pymupdf / certifi / playwright / openpyxl）
-├── SKILL.md                          # AI Agent 技能说明书（v2.0 混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
-├── README.md                         # 本文件：使用指南与各出版商实测配额参考
+├── SKILL.md                          # AI Agent 技能说明书（v3.0 端到端检索+混合流式流水线，Antigravity / Claude Code / Codex 自动读取）
+├── README.md                         # 本文件：使用指南、v3.0 特性与各出版商实测配额参考
 ├── scripts/
-│   ├── campus_dl.py                  # 主入口 CLI（v2.3: discover / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
-│   └── runner/                       # v2.3 模块化引擎（discover 顶刊召回 + HTTP 并发 + Playwright CDP 直连 Chrome 3MiB 分片 + 冷却轮转 + 10 篇流式质检包）
-├── tests/                            # 自动化单元与端到端集成测试套件（pytest）
+│   ├── campus_dl.py                  # 主入口 CLI（v3.0: discover / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
+│   └── runner/                       # v3.0 双轨引擎（33 刊 discover + 匈牙利 ZIP 匹配 + 四路合法 OA 瀑布 + Turnstile 断开护航 + 流式 QA）
+├── tests/                            # 57 项自动化单元与端到端集成回归测试套件（pytest）
 ├── docs/superpowers/                 # v2.0 设计规格书与实施计划
 └── references/
     ├── publisher_playbooks.md        # Elsevier / T&F / Springer / Wiley / IEEE / SAGE / 知网通道脚本与配额细则

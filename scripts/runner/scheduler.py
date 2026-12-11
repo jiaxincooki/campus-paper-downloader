@@ -139,6 +139,7 @@ class DualTrackScheduler:
         self._clear_blocked()
         self.state.set_engine_status("running")
         exhausted_indices: dict[str, set[int]] = {}
+        deferred_blocks: list[dict[str, str]] = []
 
         # Launch initial pure-HTTP track in background thread concurrently with Chrome track!
         http_thread = threading.Thread(
@@ -223,10 +224,11 @@ class DualTrackScheduler:
                     if stop_kind == "blocked_human":
                         reason = str(res.get("reason") or "human_verification_required")
                         tab_url = str(res.get("tab_url") or "")
+                        detach_cdp = bool(res.get("detach_cdp", False))
                         clear_resume_signal(self.workspace)
                         self._write_blocked(ready_channel, reason, tab_url)
                         self.emitter.flush_tail()
-                        if self.interactive:
+                        if self.interactive and not detach_cdp:
                             print(
                                 f"\a\n[HUMAN ACTION REQUIRED] channel={ready_channel} reason={reason}\n"
                                 f"Chrome tab brought to front ({tab_url}). Complete verification then press Enter...",
@@ -238,7 +240,7 @@ class DualTrackScheduler:
                             if self.on_resume_channel is not None:
                                 self.on_resume_channel(ready_channel)
                             continue
-                        if self.keep_alive_on_block:
+                        if self.keep_alive_on_block and not detach_cdp:
                             self.state.set_engine_status("blocked_human")
                             print(
                                 f"[BLOCKED_HUMAN] channel={ready_channel} reason={reason} tab={tab_url} "
@@ -258,11 +260,27 @@ class DualTrackScheduler:
                                 self.on_resume_channel(ready_channel)
                             self.state.set_engine_status("running")
                             continue
+                        # Cloudflare Turnstile (detach_cdp=True) or non-keep-alive block:
+                        # Finish any OTHER ready browser channels first so one blocked site never starves others!
+                        other_ready = any(
+                            ch != ready_channel and self.state.channel_is_ready(ch)
+                            for ch in browser_candidates
+                        )
+                        if detach_cdp and other_ready:
+                            deferred_blocks.append({"channel": ready_channel, "reason": reason, "tab_url": tab_url})
+                            continue
+                        if detach_cdp:
+                            print(
+                                f"[BLOCKED_HUMAN] channel={ready_channel} reason={reason} tab={tab_url} "
+                                f"(detaching Chrome CDP cleanly so Cloudflare Turnstile passes without spinning; "
+                                f"verify in Chrome then re-run engine)",
+                                flush=True,
+                            )
                         self.state.set_engine_status("blocked_human")
                         return EXIT_BLOCKED_HUMAN
 
                     # For cooling / utc_paused / unsubscribed / done: loop immediately rotates to next ready channel!
-                    if stop_kind == "unsubscribed":
+                    if stop_kind == "unsubscribed" or int(res.get("rerouted_oa") or 0) > 0:
                         # Kick off OpenAlex OA in background if items were rerouted
                         if not http_thread.is_alive():
                             http_thread = threading.Thread(
@@ -276,6 +294,16 @@ class DualTrackScheduler:
 
                 # Flush any buffered tail papers (<10) immediately BEFORE pausing or entering cooling sleep!
                 self.emitter.flush_tail()
+
+                # If deferred Cloudflare blocks exist and no other browser channels are ready, exit 42 cleanly to detach CDP
+                if deferred_blocks:
+                    last_blk = deferred_blocks[-1]
+                    self._write_blocked(last_blk["channel"], last_blk["reason"], last_blk["tab_url"])
+                    if http_thread.is_alive():
+                        http_thread.join()
+                    self.emitter.flush_tail()
+                    self.state.set_engine_status("blocked_human")
+                    return EXIT_BLOCKED_HUMAN
 
                 # No browser channel is currently ready: check cooling vs UTC-midnight vs blocked
                 wake = self.state.next_cooling_wake_epoch(channels=browser_candidates, include_utc_paused=False)
