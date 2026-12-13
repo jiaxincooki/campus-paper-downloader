@@ -20,6 +20,7 @@ from .browser import (
 )
 from .browser_channels import (
     run_cnki_batch,
+    run_ebsco_batch,
     run_elsevier_batch,
     run_ieee_batch,
     run_informs_probe_or_batch,
@@ -259,6 +260,8 @@ def cmd_engine(args: argparse.Namespace) -> None:
     allowed_channels: set[str] | None = None
     if args.publishers:
         allowed_channels = {x.strip().lower() for x in args.publishers.split(",") if x.strip()}
+        if "informs" in allowed_channels and not getattr(args, "skip_ebsco", False):
+            allowed_channels.add("ebsco")
 
     # Auto-promote Elsevier / Wiley pending items to official pure-HTTP TDM channels if user configured free API tokens
     tdm_creds = {} if getattr(args, "no_tdm", False) else load_tdm_credentials()
@@ -390,7 +393,22 @@ def cmd_engine(args: argparse.Namespace) -> None:
             return run_sage_batch(client, items, ws, state, emitter)
         if channel == "informs":
             return run_informs_probe_or_batch(
-                client, items, ws, state, emitter, enable_oa_fallback=not args.skip_oa
+                client,
+                items,
+                ws,
+                state,
+                emitter,
+                enable_ebsco_fallback=not getattr(args, "skip_ebsco", False),
+                enable_oa_fallback=not args.skip_oa,
+            )
+        if channel == "ebsco":
+            return run_ebsco_batch(
+                client,
+                items,
+                ws,
+                state,
+                emitter,
+                enable_oa_fallback=not args.skip_oa,
             )
         if channel == "cnki":
             return run_cnki_batch(client, items, ws, state, emitter)
@@ -666,6 +684,11 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
         help="Keep Chrome CDP connection alive on human verification (resume via `campus_dl.py resume`, avoiding extra Chrome 136+ popups)",
     )
     p_eng.add_argument("--skip-oa", action="store_true", help="Skip OpenAlex OA fallback for unsubscribed publishers")
+    p_eng.add_argument(
+        "--skip-ebsco",
+        action="store_true",
+        help="Skip campus EBSCOhost (research.ebsco.com) fallback when INFORMS direct subscription returns 403",
+    )
     p_eng.add_argument("--no-tdm", action="store_true", help="Disable official Elsevier/Wiley TDM pure-HTTP channels even if tokens are configured")
     p_eng.add_argument("--skip-resolve", action="store_true", help="Skip Crossref PII / IEEE arnumber pre-resolution")
     p_eng.add_argument("--clear-qa-stop", action="store_true", help="Clear existing .cache/qa_stop_signal.json before running")

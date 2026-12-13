@@ -500,10 +500,11 @@ def run_informs_probe_or_batch(
     workspace: Path,
     state: RunState,
     emitter: BatchEmitter,
+    enable_ebsco_fallback: bool = False,
     enable_oa_fallback: bool = True,
     pause_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Probe 1 INFORMS article first; on 403 immediately mark unsubscribed & reroute to OpenAlex OA."""
+    """Probe 1 INFORMS article first; on 403 immediately mark unsubscribed & reroute (EBSCO publisher PDF first, then OA)."""
     if not papers:
         return {"downloaded": 0, "stop_kind": "done"}
     quota = PUBLISHER_QUOTAS["informs"]
@@ -517,12 +518,28 @@ def run_informs_probe_or_batch(
     res = browser.fetch_chunked("informs", probe_url, timeout_ms=quota.timeout_ms)
     if res.status == 403 or (not res.ok and not _is_challenge(0, res.text_preview)):
         state.set_channel_unsubscribed("informs", f"probe_http_{res.status}")
+        ebsco_usable = (
+            enable_ebsco_fallback
+            and state.get_channel_state("ebsco").get("status") != "unsubscribed"
+        )
+        rerouted_ebsco = 0
+        rerouted_oa = 0
         for p in papers:
-            if enable_oa_fallback:
+            if ebsco_usable:
+                state.reroute_paper(p["index"], "ebsco", reason="informs_unsubscribed_ebsco_fallback")
+                rerouted_ebsco += 1
+            elif enable_oa_fallback:
                 state.reroute_paper(p["index"], "openalex_oa", reason="informs_unsubscribed_oa_fallback")
+                rerouted_oa += 1
             else:
                 state.mark_unavailable(p["index"], "informs_unsubscribed")
-        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": f"probe_http_{res.status}"}
+        return {
+            "downloaded": 0,
+            "stop_kind": "unsubscribed",
+            "reason": f"probe_http_{res.status}",
+            "rerouted_ebsco": rerouted_ebsco,
+            "rerouted_oa": rerouted_oa,
+        }
 
     downloaded = 0
     if res.ok and b"%PDF-" in res.body_bytes[:1024]:
@@ -553,6 +570,112 @@ def run_informs_probe_or_batch(
         rest["downloaded"] = downloaded + rest.get("downloaded", 0)
         return rest
     return {"downloaded": downloaded, "stop_kind": "done"}
+
+
+def run_ebsco_batch(
+    browser: Any,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    enable_oa_fallback: bool = True,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download authentic publisher PDFs via campus-authenticated EBSCOhost (research.ebsco.com), rerouting misses to OA."""
+    if not papers:
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    quota = PUBLISHER_QUOTAS["ebsco"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+
+    if not hasattr(browser, "ebsco_probe_session") or not hasattr(browser, "ebsco_fetch_pdf"):
+        state.set_channel_unsubscribed("ebsco", "ebsco_client_unsupported")
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason="ebsco_unsupported_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], "ebsco_client_unsupported")
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": "ebsco_client_unsupported", "rerouted_oa": rerouted_oa}
+
+    probe = browser.ebsco_probe_session("ebsco", timeout_ms=quota.timeout_ms)
+    opid = str(probe.get("opid") or "").strip()
+    if not probe.get("authenticated") or not opid:
+        reason = str(probe.get("reason") or "ebsco_unauthenticated")
+        state.set_channel_unsubscribed("ebsco", reason)
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason=f"{reason}_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], reason)
+        return {
+            "downloaded": 0,
+            "stop_kind": "unsubscribed",
+            "reason": reason,
+            "rerouted_oa": rerouted_oa,
+        }
+
+    downloaded = 0
+    rerouted_oa = 0
+    for paper in papers:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "qa_early_stop"}
+
+        res = browser.ebsco_fetch_pdf("ebsco", opid, paper, timeout_ms=quota.timeout_ms)
+        if res.ok and b"%PDF-" in res.body_bytes[:1024]:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
+            if ok:
+                sha = hashlib.sha256(res.body_bytes).hexdigest()
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "ebsco", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                    downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+        elif res.status == 429:
+            state.set_channel_cooling("ebsco", quota.cooldown_seconds, "ebsco_http_429")
+            return {
+                "downloaded": downloaded,
+                "rerouted_oa": rerouted_oa,
+                "stop_kind": "cooling",
+                "reason": "ebsco_http_429",
+            }
+        elif (
+            res.status == 401
+            or res.error in ("ebsco_session_expired", "ebsco_challenge")
+            or _is_challenge(res.status, res.text_preview)
+        ):
+            browser.bring_to_front("ebsco")
+            reason = res.error or f"ebsco_auth_{res.status}"
+            state.set_channel_blocked_human("ebsco", reason, res.url)
+            return {
+                "downloaded": downloaded,
+                "rerouted_oa": rerouted_oa,
+                "stop_kind": "blocked_human",
+                "reason": reason,
+                "tab_url": res.url,
+            }
+        elif res.status == 404 or (res.error or "").startswith(("ebsco_not_found", "ebsco_no_pdf")):
+            if enable_oa_fallback:
+                state.reroute_paper(paper["index"], "openalex_oa", reason="ebsco_not_found_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_failed(paper["index"], res.error or "ebsco_not_found")
+        else:
+            state.mark_failed(paper["index"], res.error or f"ebsco_http_{res.status}")
+
+        if pause > 0:
+            time.sleep(pause)
+
+    return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "done"}
 
 
 def _match_downloaded_cnki_pdf(

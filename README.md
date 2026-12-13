@@ -1,7 +1,11 @@
-# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.2）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.3）
 
 这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 前置 10 秒集中热身 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
-v3.2 基于独立盲测复盘（`BPC + 机器学习` 2016–2026：51/58、全程仅人工点 1 次、0 错篇）全面修复全部 P0/P1 隐患，并在 v3.0/v3.1（1D-CSP 137/148、3D-BPP 116/120）基础上升级：
+v3.3 在 v3.2 基础上新增 **EBSCOhost（`research.ebsco.com`）高校原版全文通道**，实测零验证码拿下 30/30 篇 2024–2026 最新 IJOC 原版排版 PDF（含付印前电子版）：
+- **INFORMS 官网 403 → EBSCOhost 原版 PDF → 6 源 OA 两级智能瀑布**：许多高校未直订 `pubsonline.informs.org`（返回 403），但图书馆订购了 EBSCO Business Source Complete（IJOC/OR/MS/TS 等顶刊无滞后期原版 PDF）。引擎自动通过校园网 IP 识别任意高校的 `/c/{opid}/` 会话（零硬编码），精准按 DOI/标题解析 `recordId` 并通过签名 `cds/retrieve` 直链内存取回原版 PDF；若本校未订 EBSCO 或个别刚上线 AiA 暂未入库，则自动无缝回退 6 源合法 OA 瀑布（可选 `--skip-ebsco` 跳过）；
+- **代理分流指南与 `diagnose` 全面覆盖 EBSCO**：新增 `ebsco.com`、`ebscohost.com`、`ebsco.zone`、`epnet.com`、`ebsco.net` 直连分流规则，彻底避免校外代理 IP 触发 CARSI Error 103。
+
+v3.2 核心底座特性完整保留：
 - **英文首页标题有序双词门禁 + 全通道落盘前 SHA-256 防重**：杜绝同作者后续论文因在 Page 2–3 引用前作标题或共享词袋而被误判放行，且所有 HTTP/浏览器通道落盘前实时拦截重复 SHA-256；OA 候选标题匹配升级为严格双向 Jaccard（`>= 0.72`）；
 - **顶刊召回引擎大幅加固（`campus_dl.py discover`）**：`or-ie` 扩充至 42 刊（补齐 `TS` / `IJOO` / `TRB/C/E` / `MOR` / `SIOPT` / `ORP` / `EJTL`），新增 **`or-ml`**（OR+AI/ML 顶刊：`AIJ`/`JAIR`/`JMLR`/`TPAMI`/`AAAI`）与 **`routing-bpc`** 预设；8-ISSN 合并批量查询 + Crossref 429/5xx 指数退避重试 + 自动过滤 `.cd` 伴随代码 DOI + 种子论文**后向参考文献与共引挖掘** + `failed_requests` 遥测；
 - **纯 HTTP 开放通道升级（`DirectOAChannel` + 6 路合法 OA 瀑布）**：原生支持清单直连 `pdf_url`/`oa_pdf_url`（JMLR、NeurIPS、ICML、AAAI、arXiv 等顶会/OA 期刊直下），未订阅出版商 OA 瀑布升级为 **`manifest oa_pdf_url → Unpaywall API → OpenAlex → Optimization-Online → HAL → arXiv`**；
@@ -24,7 +28,7 @@ campus-paper-downloader/
 │   ├── campus_dl.py                  # 主入口 CLI（v3.2: discover / warmup / configure-tdm / prepare-manifest / engine / qa-next / qa-verdict / resume；保留全部 v1.6 子命令）
 │   ├── sync_global_skill.ps1         # Windows 全局技能目录镜像同步脚本（生成实体目录避免 Junction 被跳过）
 │   └── runner/                       # v3.2 双轨引擎（42+刊 discover + DirectOA/Unpaywall 6 路 OA + 匈牙利 ZIP 匹配 + Turnstile 非阻断脱离 + 流式 QA）
-├── tests/                            # 67 项自动化单元与端到端集成回归测试套件（pytest）
+├── tests/                            # 自动化单元与端到端集成回归测试套件（pytest）
 ├── docs/superpowers/                 # v2.0 设计规格书与实施计划
 └── references/
     ├── publisher_playbooks.md        # Elsevier / T&F / Springer / Wiley / IEEE / SAGE / 知网通道脚本与配额细则

@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -373,6 +375,93 @@ def chunked_fetch_with_recovery(
             )
         except Exception as exc2:
             return BrowserFetchResult(ok=False, status=0, url=url, error=f"eval_retry_err:{exc2}")
+
+
+_EBSCO_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "for", "and", "in", "on", "to", "with", "by", "from", "at", "as", "into", "over", "under", "via",
+})
+_EBSCO_OPID_RE = re.compile(r"^/c/([a-zA-Z0-9_-]{3,32})(?:/|$)")
+_EBSCO_RECORD_ID_RE = re.compile(r"/c/[a-zA-Z0-9_-]{3,32}/(?:viewer/pdf|details)/([a-zA-Z0-9_-]{4,48})(?:/|\?|$)")
+_EBSCO_AUTH_BLOCK_MARKERS = ("login.ebsco.com", "webauth/login", "shibboleth", "/cas/login", "idp.")
+
+
+def _fold_ascii_simple(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text or "")
+    s = s.replace("ß", "ss").replace("ø", "o").replace("Ø", "O").replace("ł", "l").replace("Ł", "L")
+    return "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
+
+
+def extract_ebsco_opid(url: str) -> str:
+    """Extract institutional opid from an authenticated https://research.ebsco.com/c/{opid}/... URL."""
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host != "research.ebsco.com":
+        return ""
+    m = _EBSCO_OPID_RE.match(parsed.path or "")
+    return m.group(1) if m else ""
+
+
+def extract_ebsco_record_id(url: str) -> str:
+    """Extract EBSCO recordId from a /c/{opid}/details/{id} or /c/{opid}/viewer/pdf/{id} URL."""
+    if not url:
+        return ""
+    m = _EBSCO_RECORD_ID_RE.search(url.strip())
+    return m.group(1) if m else ""
+
+
+def pick_best_ebsco_search_result(
+    paper: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Pick the best matching EBSCO search candidate by exact DOI or strict bidirectional title match."""
+    if not candidates:
+        return None
+    target_doi = (paper.get("doi") or "").strip().lower()
+    target_title_folded = _fold_ascii_simple(paper.get("title") or "")
+    t_all = [w for w in re.findall(r"[a-z0-9]+", target_title_folded) if len(w) >= 2]
+    t_toks = [w for w in t_all if w not in _EBSCO_STOPWORDS] or t_all
+    t_set = set(t_toks)
+    t_bgs = list(zip(t_all, t_all[1:]))
+
+    best_score = 0.0
+    best_cand: dict[str, Any] | None = None
+    for cand in candidates:
+        rec_id = (cand.get("record_id") or "").strip() or extract_ebsco_record_id(cand.get("href") or "")
+        if not rec_id:
+            continue
+        has_pdf = bool(cand.get("has_pdf", False))
+        c_doi = (cand.get("doi") or "").strip().lower()
+        c_snip = (cand.get("snippet") or "").lower()
+        if target_doi and (target_doi == c_doi or target_doi in c_snip):
+            score = 1.0 + (0.05 if has_pdf else 0.0)
+            if score > best_score:
+                best_score = score
+                best_cand = {**cand, "record_id": rec_id}
+            continue
+
+        c_title_folded = _fold_ascii_simple(cand.get("title") or "")
+        c_all = [w for w in re.findall(r"[a-z0-9]+", c_title_folded) if len(w) >= 2]
+        c_toks = [w for w in c_all if w not in _EBSCO_STOPWORDS] or c_all
+        c_set = set(c_toks)
+        if not t_set or not c_set:
+            continue
+
+        cov_t = len(t_set & c_set) / len(t_set)
+        cov_c = len(t_set & c_set) / len(c_set)
+        if cov_t < 0.72:
+            continue
+        if len(t_set) >= 4 and cov_c < 0.60:
+            continue
+
+        c_bg_set = set(zip(c_all, c_all[1:]))
+        bg_cov = (sum(1 for bg in t_bgs if bg in c_bg_set) / len(t_bgs)) if t_bgs else cov_t
+        score = (0.55 * cov_t) + (0.25 * cov_c) + (0.20 * bg_cov) + (0.04 if has_pdf else 0.0)
+        if score > best_score:
+            best_score = score
+            best_cand = {**cand, "record_id": rec_id}
+    return best_cand
 
 
 def pick_best_cnki_search_result(paper: dict[str, Any], candidates: list[dict[str, str]]) -> str:
@@ -767,3 +856,242 @@ class PlaywrightCDPClient:
         # Same-tab navigation preserves kns.cnki.net Referer and resets Chrome's per-tab download counter
         page.evaluate("(u) => { window.location.href = u; }", pdf_href)
         return {"status": "triggered", "url": cur_url, "pdf_href": pdf_href}
+
+    def ebsco_probe_session(self, key: str = "ebsco", timeout_ms: int = 25_000) -> dict[str, Any]:
+        """Probe https://research.ebsco.com/ on campus IP to auto-detect institutional opid (no login bypass)."""
+        self.ensure_tab(key, "https://research.ebsco.com/", background=True)
+        page = self._tabs[key]
+        cur_url = str(page.url or "")
+        opid = extract_ebsco_opid(cur_url)
+        if opid:
+            return {"authenticated": True, "opid": opid, "url": cur_url, "reason": "ok"}
+
+        try:
+            page.goto("https://research.ebsco.com/", wait_until="domcontentloaded", timeout=timeout_ms)
+        except Exception as exc:
+            return {"authenticated": False, "opid": "", "url": str(page.url or ""), "reason": f"ebsco_nav_err:{exc}"}
+
+        deadline = time.monotonic() + min(12.0, max(4.0, timeout_ms / 1000.0))
+        while time.monotonic() < deadline:
+            cur_url = str(page.url or "")
+            opid = extract_ebsco_opid(cur_url)
+            if opid:
+                return {"authenticated": True, "opid": opid, "url": cur_url, "reason": "ok"}
+            low = cur_url.lower()
+            if any(m in low for m in _EBSCO_AUTH_BLOCK_MARKERS):
+                return {"authenticated": False, "opid": "", "url": cur_url, "reason": "ebsco_login_required"}
+            page.wait_for_timeout(400)
+
+        cur_url = str(page.url or "")
+        opid = extract_ebsco_opid(cur_url)
+        if opid:
+            return {"authenticated": True, "opid": opid, "url": cur_url, "reason": "ok"}
+        return {"authenticated": False, "opid": "", "url": cur_url, "reason": "ebsco_opid_not_detected"}
+
+    def _ebsco_search_record_id(
+        self,
+        page: Any,
+        opid: str,
+        paper: dict[str, Any],
+        timeout_ms: int = 25_000,
+    ) -> tuple[str, str]:
+        """Resolve an EBSCO recordId by exact DOI (first) or exact title phrase search."""
+        explicit_id = (paper.get("ebsco_record_id") or "").strip() or extract_ebsco_record_id(paper.get("url") or "")
+        if explicit_id:
+            return explicit_id, ""
+
+        doi = (paper.get("doi") or "").strip()
+        raw_title = re.sub(r'["\r\n\t]+', " ", (paper.get("title") or "")).strip()
+        clean_title = re.sub(r"\s+", " ", raw_title)[:160].strip()
+
+        queries: list[str] = []
+        if doi:
+            queries.append(f'"{doi}"')
+        if clean_title:
+            queries.append(f'"{clean_title}"')
+        if not queries:
+            return "", "ebsco_missing_query"
+
+        search_url = f"https://research.ebsco.com/c/{opid}/search"
+        for query in queries:
+            try:
+                page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                pass
+            cur_url = str(page.url or "")
+            if any(m in cur_url.lower() for m in _EBSCO_AUTH_BLOCK_MARKERS):
+                return "", "ebsco_session_expired"
+
+            try:
+                box = page.locator("input[type='search'], [role='searchbox'], input[role='combobox']").first
+                box.wait_for(state="visible", timeout=min(12_000, timeout_ms))
+                box.fill(query)
+                box.press("Enter")
+            except Exception as exc:
+                return "", f"ebsco_searchbox_err:{exc}"
+
+            # Wait for either result links or explicit zero-result notice
+            deadline = time.monotonic() + min(14.0, max(5.0, timeout_ms / 1000.0))
+            while time.monotonic() < deadline:
+                cur_url = str(page.url or "")
+                if any(m in cur_url.lower() for m in _EBSCO_AUTH_BLOCK_MARKERS):
+                    return "", "ebsco_session_expired"
+                state_info = page.evaluate(
+                    """() => {
+                        const links = document.querySelectorAll('a[href*="/details/"], a[href*="/viewer/pdf/"]');
+                        const body = (document.body ? document.body.innerText.slice(0, 1500) : '');
+                        const noRes = /No results|0 results|结果总数[：:]\\s*0\\b|未找到结果/i.test(body);
+                        const chal = /cloudflare|turnstile|captcha|verify you are human/i.test(body);
+                        return { count: links.length, noRes, chal };
+                    }"""
+                )
+                if state_info.get("chal"):
+                    return "", "ebsco_challenge"
+                if int(state_info.get("count") or 0) > 0 or state_info.get("noRes"):
+                    break
+                page.wait_for_timeout(350)
+
+            candidates = page.evaluate(
+                """() => {
+                    const cards = Array.from(document.querySelectorAll('article, [data-auto="result-item"], li'));
+                    const seen = new Set();
+                    const out = [];
+                    for (const card of cards) {
+                        const links = Array.from(card.querySelectorAll('a[href*="/details/"], a[href*="/viewer/pdf/"]'));
+                        if (!links.length) continue;
+                        let recId = '';
+                        let title = '';
+                        let hasPdf = false;
+                        let href = '';
+                        for (const a of links) {
+                            const h = a.getAttribute('href') || '';
+                            const m = h.match(/\\/c\\/[a-zA-Z0-9_-]+\\/(?:viewer\\/pdf|details)\\/([a-zA-Z0-9_-]{4,48})/);
+                            if (m && !recId) {
+                                recId = m[1];
+                                href = h;
+                            }
+                            if (h.includes('/viewer/pdf/')) hasPdf = true;
+                            const txt = (a.innerText || '').trim();
+                            if (txt.length > title.length && !/^(PDF|立即获取|访问选项|在线全文|Full Text)/i.test(txt)) {
+                                title = txt;
+                            }
+                        }
+                        if (!recId || seen.has(recId)) continue;
+                        seen.add(recId);
+                        const snip = (card.innerText || '').slice(0, 800);
+                        if (/\\bPDF\\b|PDF Full Text|PDF 全文/i.test(snip)) hasPdf = true;
+                        out.push({ record_id: recId, title, href, has_pdf: hasPdf, snippet: snip });
+                        if (out.length >= 12) break;
+                    }
+                    return out;
+                }"""
+            )
+            hit = pick_best_ebsco_search_result(paper, candidates or [])
+            if hit and hit.get("record_id"):
+                return str(hit["record_id"]), ""
+        return "", "ebsco_not_found"
+
+    def ebsco_fetch_pdf(
+        self,
+        key: str,
+        opid: str,
+        paper: dict[str, Any],
+        timeout_ms: int = 30_000,
+    ) -> BrowserFetchResult:
+        """Resolve paper on EBSCOhost and fetch authentic publisher PDF bytes via signed cds/retrieve URL."""
+        page = self._tabs[key]
+        record_id, err = self._ebsco_search_record_id(page, opid, paper, timeout_ms=timeout_ms)
+        if not record_id:
+            if err in ("ebsco_session_expired", "ebsco_challenge"):
+                return BrowserFetchResult(ok=False, status=401, url=str(page.url or ""), error=err, text_preview=err)
+            return BrowserFetchResult(ok=False, status=404, url=str(page.url or ""), error=err or "ebsco_not_found")
+
+        # Fast path: same-origin aggregator API returns signed content.ebscohost.com/cds/retrieve PDF URL
+        api_url = (
+            f"https://research.ebsco.com/api/researcher-edge-aggregator/v1/records/{record_id}/fulltext/pdf"
+            f"?sourceRecordId={record_id}&opid={opid}&intent=download&lang=en-US"
+        )
+        meta = self.fetch_chunked(key, api_url, timeout_ms=timeout_ms)
+        if meta.status == 429:
+            return BrowserFetchResult(ok=False, status=429, url=api_url, error="ebsco_http_429")
+        if meta.status in (401, 403):
+            return BrowserFetchResult(
+                ok=False,
+                status=meta.status,
+                url=api_url,
+                text_preview=meta.text_preview,
+                error=f"ebsco_api_http_{meta.status}",
+            )
+
+        signed_url = ""
+        if meta.ok and meta.body_bytes:
+            try:
+                payload = json.loads(meta.body_bytes.decode("utf-8", errors="ignore"))
+                if isinstance(payload, dict):
+                    signed_url = str(payload.get("url") or payload.get("pdfUrl") or "").strip()
+            except Exception:
+                signed_url = ""
+
+        if signed_url.startswith("http"):
+            # 1) Playwright APIRequestContext shares browser cookies and bypasses browser CORS cleanly
+            try:
+                resp = self._context.request.get(
+                    signed_url,
+                    headers={"Referer": "https://research.ebsco.com/", "Accept": "application/pdf,*/*"},
+                    timeout=timeout_ms,
+                )
+                raw = resp.body()
+                if resp.status == 200 and b"%PDF-" in raw[:1024]:
+                    return BrowserFetchResult(
+                        ok=True,
+                        status=200,
+                        url=signed_url,
+                        content_type="application/pdf",
+                        body_bytes=raw,
+                    )
+            except Exception:
+                pass
+            # 2) Direct Python fallback over campus network (bypassing system proxy)
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req = urllib.request.Request(
+                    signed_url,
+                    headers={"Referer": "https://research.ebsco.com/", "User-Agent": "Mozilla/5.0"},
+                )
+                with opener.open(req, timeout=max(10.0, timeout_ms / 1000.0)) as r:
+                    raw = r.read()
+                    if b"%PDF-" in raw[:1024]:
+                        return BrowserFetchResult(
+                            ok=True,
+                            status=200,
+                            url=signed_url,
+                            content_type="application/pdf",
+                            body_bytes=raw,
+                        )
+            except Exception:
+                pass
+
+        # Fallback: open viewer page and intercept the 200 cds/retrieve PDF response directly in memory
+        viewer_url = f"https://research.ebsco.com/c/{opid}/viewer/pdf/{record_id}?x-system-initiated=true"
+        try:
+            with page.expect_response(
+                lambda r: "cds/retrieve" in (r.url or "") and r.status == 200,
+                timeout=timeout_ms,
+            ) as resp_info:
+                page.goto(viewer_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            raw = resp_info.value.body()
+            if b"%PDF-" in raw[:1024]:
+                return BrowserFetchResult(
+                    ok=True,
+                    status=200,
+                    url=str(resp_info.value.url or viewer_url),
+                    content_type="application/pdf",
+                    body_bytes=raw,
+                )
+        except Exception as exc:
+            cur_url = str(page.url or viewer_url)
+            if any(m in cur_url.lower() for m in _EBSCO_AUTH_BLOCK_MARKERS):
+                return BrowserFetchResult(ok=False, status=401, url=cur_url, error="ebsco_session_expired")
+            return BrowserFetchResult(ok=False, status=404, url=viewer_url, error=f"ebsco_no_pdf:{exc}")
+
+        return BrowserFetchResult(ok=False, status=404, url=viewer_url, error="ebsco_no_pdf")

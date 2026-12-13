@@ -97,6 +97,8 @@ def classify_publisher(
         return "ieee"
     if d.startswith("10.1287/") or "pubsonline.informs.org" in u:
         return "informs"
+    if "research.ebsco.com" in u or "ebscohost.com" in u:
+        return "ebsco"
 
     if _has_cjk(title) or _has_cjk(journal_info, min_chars=2):
         return "cnki"
@@ -176,7 +178,7 @@ def normalize_manifest(
             cnki_url=cnki_url,
         )
         # Prefer explicit known publisher unless it's empty/unknown/other
-        if explicit_pub in {"elsevier", "tf", "springer", "wiley", "ieee", "sage", "informs", "cn_oa", "direct_oa", "cnki"}:
+        if explicit_pub in {"elsevier", "tf", "springer", "wiley", "ieee", "sage", "informs", "ebsco", "cn_oa", "direct_oa", "cnki"}:
             # Still enforce slider_guarded override to cnki
             if explicit_pub == "cn_oa" and computed_pub == "cnki":
                 publisher = "cnki"
@@ -191,7 +193,8 @@ def normalize_manifest(
         else:
             lang = "zh" if (_has_cjk(title) or publisher in {"cn_oa", "cnki"}) else "en"
 
-        papers.append({
+        ebsco_record_id = strip_pua(item.get("ebsco_record_id") or "")
+        entry = {
             "index": idx,
             "title": title,
             "authors": authors,
@@ -206,7 +209,10 @@ def normalize_manifest(
             "filename": filename,
             "lang": lang,
             "publisher": publisher,
-        })
+        }
+        if ebsco_record_id:
+            entry["ebsco_record_id"] = ebsco_record_id
+        papers.append(entry)
 
     if create_dirs:
         for folder in sorted({p["folder"] for p in papers}):

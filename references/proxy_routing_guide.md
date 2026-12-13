@@ -79,6 +79,11 @@ sciencedirectassets.com
 tandfonline.com
 taylorfrancis.com
 informs.org
+ebsco.com
+ebscohost.com
+ebsco.zone
+epnet.com
+ebsco.net
 doi.org
 springer.com
 springernature.com
@@ -89,10 +94,13 @@ cnpereading.com
 cnki.net
 ```
 *(Optional if your university subscribes to these too: `proquest.com`,
-`ebscohost.com`, plus your own university domain `*.edu.cn`. Note: `cnki.net`
-usually matches `geosite:cn` automatically in Whitelist mode, but adding it
-explicitly guarantees campus-IP direct routing even under Global/custom proxy
-configs.)*
+plus your own university domain `*.edu.cn`. Note: adding `ebsco.com`, `ebscohost.com`,
+`ebsco.zone`, `epnet.com`, and `ebsco.net` to `DIRECT` lets `https://research.ebsco.com/`
+auto-recognize campus IP with zero CARSI/Error 103 redirect, unlocking Business Source Complete
+authentic publisher PDFs for INFORMS journals such as IJOC/OR/MS/TS even when the university
+does not subscribe directly to `pubsonline.informs.org`. `cnki.net` usually matches `geosite:cn`
+automatically in Whitelist mode, but adding it explicitly guarantees campus-IP direct routing
+even under Global/custom proxy configs.)*
 
 ---
 
@@ -113,6 +121,11 @@ configs.)*
      domain:tandfonline.com
      domain:taylorfrancis.com
      domain:informs.org
+     domain:ebsco.com
+     domain:ebscohost.com
+     domain:ebsco.zone
+     domain:epnet.com
+     domain:ebsco.net
      domain:doi.org
      domain:springer.com
      domain:springernature.com
@@ -148,6 +161,11 @@ prepend-rules:
   - DOMAIN-SUFFIX,tandfonline.com,DIRECT
   - DOMAIN-SUFFIX,taylorfrancis.com,DIRECT
   - DOMAIN-SUFFIX,informs.org,DIRECT
+  - DOMAIN-SUFFIX,ebsco.com,DIRECT
+  - DOMAIN-SUFFIX,ebscohost.com,DIRECT
+  - DOMAIN-SUFFIX,ebsco.zone,DIRECT
+  - DOMAIN-SUFFIX,epnet.com,DIRECT
+  - DOMAIN-SUFFIX,ebsco.net,DIRECT
   - DOMAIN-SUFFIX,doi.org,DIRECT
   - DOMAIN-SUFFIX,springer.com,DIRECT
   - DOMAIN-SUFFIX,springernature.com,DIRECT

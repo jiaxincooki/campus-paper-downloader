@@ -1589,7 +1589,7 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
     except Exception as e:
         report["public_ip"] = {"status": "error", "error": str(e)}
 
-    for h in ("www.sciencedirect.com", "www.tandfonline.com", "pubsonline.informs.org", "api.crossref.org"):
+    for h in ("www.sciencedirect.com", "www.tandfonline.com", "pubsonline.informs.org", "research.ebsco.com", "api.crossref.org"):
         report["hosts"].append(_check_host(h))
 
     recs: list[str] = []
@@ -1609,7 +1609,8 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
             recs.append(
                 f"Outbound IP ({ip_info.get('query')}, {cc} / {isp_str.strip()}) looks like an overseas proxy/VPN. "
                 "Add publisher domains (sciencedirect.com, elsevier.com, els-cdn.com, sciencedirectassets.com, "
-                "tandfonline.com, taylorfrancis.com, informs.org, doi.org) to DIRECT rules in v2rayN/Clash without turning off your whole proxy."
+                "tandfonline.com, taylorfrancis.com, informs.org, ebsco.com, ebscohost.com, ebsco.zone, epnet.com, ebsco.net, doi.org) "
+                "to DIRECT rules in v2rayN/Clash without turning off your whole proxy."
             )
     elif ip_info.get("status") != "success":
         recs.append("Could not query public IP; verify campus network portal login or local proxy health.")

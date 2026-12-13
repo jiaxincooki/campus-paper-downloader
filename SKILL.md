@@ -1,14 +1,15 @@
 ---
 name: campus-paper-downloader
 description: >-
-  v3.2 compliant campus-network top-journal discovery & batch PDF downloading
+  v3.3 compliant campus-network top-journal discovery & batch PDF downloading
   (Triggers: 下载论文, 批量下载, 下文献, 检索并下载, 找顶刊文献, 补文献, 校园网下载,
-  知网下载, CNKI, 文献清单下载, download papers, batch download PDFs, discover literature).
+  知网下载, CNKI, EBSCO, 文献清单下载, download papers, batch download PDFs, discover literature).
   Supports topic-only discovery (OR/IE, OR+ML, Routing/BPC presets + snowball), any input
-  list, DirectOA + 6-source Unpaywall/OA waterfall, CDP dual-track engine, and 10-paper flash QA.
+  list, EBSCOhost full-text channel (INFORMS->EBSCO->OA), DirectOA + 6-source Unpaywall/OA waterfall,
+  CDP dual-track engine, and 10-paper flash QA.
 ---
 
-# Campus Paper Downloader (v3.2 Discovery + DirectOA/Unpaywall + Dual-Track Engine + Streaming QA)
+# Campus Paper Downloader (v3.3 Discovery + EBSCOhost + DirectOA/Unpaywall + Dual-Track Engine + Streaming QA)
 
 Streamlined, compliant workflow for discovering and batch-downloading authentic
 publisher PDFs on a university campus network without disturbing the user's normal
@@ -85,8 +86,10 @@ or asks to discover & download top-journal literature for a research topic witho
        runs pure-HTTP channels (`springer`, `direct_oa`, domain-concurrent `cn_oa`, TDM,
        and the **6-source legal OA waterfall** `manifest oa_pdf_url -> Unpaywall -> OpenAlex
        -> Optimization-Online -> HAL -> arXiv`) in parallel with single-owner Chrome channels
-       ordered cooldown-first (`ieee` -> `informs` -> `elsevier` -> `tf` -> `wiley` -> `sage`
-       -> `cnki`), keeps pure-HTTP tracks running to completion even if Chrome detaches on
+       ordered cooldown-first (`ieee` -> `informs` -> `ebsco` -> `elsevier` -> `tf` -> `wiley` -> `sage`
+       -> `cnki`), automatically cascading unsubscribed INFORMS 403s into **campus EBSCOhost
+       (`research.ebsco.com`) authentic publisher PDFs** before falling back to 6-source OA,
+       keeps pure-HTTP tracks running to completion even if Chrome detaches on
        Turnstile, recovers automatically from Playwright `Execution context was destroyed`
        errors, isolates single-channel errors, backfills any orphan pending PDFs on restart,
        uses cross-process locked state merging, and emits an atomic QA batch packet
@@ -166,9 +169,13 @@ with a clean campus-network pipeline (supporting both the **v2.0 automated Pytho
      pause on puzzle CAPTCHA (~every 18–25 papers) or `c_m_expire` (~20 min) and
      verify collected PDFs with `pypdf` + `PyMuPDF` fallback (+ visual page-1 check
      for pure scanned 2010–2011 PDFs).
-   - **Unsubscribed publishers (e.g., INFORMS when not held by the library)**:
-     verify institutional subscription once, optionally check open author copies
-     via `openalex`, otherwise annotate cleanly as unavailable.
+   - **INFORMS (`10.1287/*`) + EBSCOhost (`research.ebsco.com`, v3.3)**:
+     probes 1 article on `pubsonline.informs.org`; on 403 automatically cascades to
+     campus **EBSCOhost** (auto-detecting the university's `/c/{opid}/` session, fetching
+     authentic publisher-typeset PDFs via `/api/researcher-edge-aggregator/v1/records/{id}/fulltext/pdf`
+     + signed `content.ebscohost.com/cds/retrieve` with zero embargo on Business Source Complete);
+     if EBSCO is unsubscribed or an individual Article in Advance is not yet indexed, cleanly
+     falls back to the 6-source legal OA waterfall (pass `--skip-ebsco` to disable).
 4. **Local strict 3-page PDF verification receiver (`127.0.0.1`)** — every single
    PDF or ZIP is verified with `pypdf` (plus automatic `PyMuPDF` fallback for
    Chinese/CJK Founder-font PDFs when run with `--with pymupdf`) across pages 1–3
@@ -314,7 +321,8 @@ on any new machine:
    shows an overseas datacenter IP instead of campus IP, explain clearly and—
    only with user consent + config backup—add publisher domains
    (`sciencedirect.com`, `elsevier.com`, `els-cdn.com`, `sciencedirectassets.com`,
-   `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `doi.org`,
+   `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `ebsco.com`, `ebscohost.com`,
+   `ebsco.zone`, `epnet.com`, `ebsco.net`, `doi.org`,
    `springer.com`, `springernature.com`, `ieee.org`, `wiley.com`,
    `sagepub.com`, `cnpereading.com`) to `DIRECT` while leaving Google/AI proxy
    rules untouched.
@@ -496,11 +504,13 @@ stdout:
   into canonical `.cache/manifest.json` (strips Founder PUA chars, preserves `oa_pdf_url`,
   routes direct OA PDFs to `direct_oa`, routes Chinese OA vs CNKI, deduplicates filenames, and
   optionally reuses verified PDFs from `--local-library`).
-- `engine`: **v3.2 dual-track automated runner** — runs pure-HTTP channels (`springer`,
+- `engine`: **v3.3 dual-track automated runner** — runs pure-HTTP channels (`springer`,
   `direct_oa`, `cn_oa`, TDM, and 6-source `openalex_oa` incl. Unpaywall + `oa_pdf_url`) in
-  parallel with single-owner Playwright CDP Chrome channels (`ieee`, `informs`, `elsevier`
+  parallel with single-owner Playwright CDP Chrome channels (`ieee`, `informs`, `ebsco`, `elsevier`
   25-PII ZIP with Hungarian matching, `tf`, `wiley`, `sage`, `cnki` multi-tab collector),
-  enforces Page-1 header ordered-bigram title verification + pre-save SHA-256 dedup across all
+  automatically cascading unsubscribed `informs` 403 -> campus `ebsco` authentic publisher PDFs ->
+  6-source OA (`--skip-ebsco` to bypass), enforces Page-1 header ordered-bigram title verification
+  + pre-save SHA-256 dedup across all
   channels, keeps pure-HTTP tracks running to completion when Chrome detaches on Turnstile,
   uses 3 MiB WebSocket chunked transfer (zero LNA prompts, zero MCP frame limits), persists
   `.cache/run_state.json`, emits 10-paper QA batches (`.cache/qa_batches/batch_NNN.json`), and
