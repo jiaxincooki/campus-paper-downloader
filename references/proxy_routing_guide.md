@@ -84,6 +84,10 @@ ebscohost.com
 ebsco.zone
 epnet.com
 ebsco.net
+siam.org
+acm.org
+proquest.com
+proquest.umi.com
 doi.org
 springer.com
 springernature.com
@@ -126,6 +130,10 @@ even under Global/custom proxy configs.)*
      domain:ebsco.zone
      domain:epnet.com
      domain:ebsco.net
+     domain:siam.org
+     domain:acm.org
+     domain:proquest.com
+     domain:proquest.umi.com
      domain:doi.org
      domain:springer.com
      domain:springernature.com
@@ -166,6 +174,10 @@ prepend-rules:
   - DOMAIN-SUFFIX,ebsco.zone,DIRECT
   - DOMAIN-SUFFIX,epnet.com,DIRECT
   - DOMAIN-SUFFIX,ebsco.net,DIRECT
+  - DOMAIN-SUFFIX,siam.org,DIRECT
+  - DOMAIN-SUFFIX,acm.org,DIRECT
+  - DOMAIN-SUFFIX,proquest.com,DIRECT
+  - DOMAIN-SUFFIX,proquest.umi.com,DIRECT
   - DOMAIN-SUFFIX,doi.org,DIRECT
   - DOMAIN-SUFFIX,springer.com,DIRECT
   - DOMAIN-SUFFIX,springernature.com,DIRECT

@@ -1,7 +1,7 @@
 [project]
 name = "campus-paper-downloader"
-version = "3.3.0"
-description = "v3.3 compliant campus-network top-journal discovery (42+ OR/IE/OR-ML journals, 429 retry, backward-ref mining), 10s pre-flight warmup, EBSCOhost full-text channel (INFORMS -> EBSCO -> 6-source OA waterfall), DirectOA + Unpaywall, dual-track engine with Page-1 title-bigram & pre-save SHA-256 guards, and streaming 10-paper QA"
+version = "3.4.0"
+description = "v3.4 compliant campus-network top-journal discovery (OR/IE 44+, OR-ML, CS-Algo, Engineering presets), HTTP-first + TDM + CDP dual-track engine (Elsevier, Springer, T&F, Wiley, IEEE, SIAM, ACM, SAGE, INFORMS->EBSCO/ProQuest year-aware waterfall, DirectOA, CNKI), 10s warmup, and streaming 10-paper QA"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

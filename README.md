@@ -1,11 +1,12 @@
-# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.3）
+# 校园网正版论文检索与批量下载工具与 Skill 使用教程（v3.4）
 
-这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 前置 10 秒集中热身 + 双轨高速下载 + 每 10 篇流式质检”工作流**。
-v3.3 在 v3.2 基础上新增 **EBSCOhost（`research.ebsco.com`）高校原版全文通道**，实测零验证码拿下 30/30 篇 2024–2026 最新 IJOC 原版排版 PDF（含付印前电子版）：
-- **INFORMS 官网 403 → EBSCOhost 原版 PDF → 6 源 OA 两级智能瀑布**：许多高校未直订 `pubsonline.informs.org`（返回 403），但图书馆订购了 EBSCO Business Source Complete（IJOC/OR/MS/TS 等顶刊无滞后期原版 PDF）。引擎自动通过校园网 IP 识别任意高校的 `/c/{opid}/` 会话（零硬编码），精准按 DOI/标题解析 `recordId` 并通过签名 `cds/retrieve` 直链内存取回原版 PDF；若本校未订 EBSCO 或个别刚上线 AiA 暂未入库，则自动无缝回退 6 源合法 OA 瀑布（可选 `--skip-ebsco` 跳过）；
-- **代理分流指南与 `diagnose` 全面覆盖 EBSCO**：新增 `ebsco.com`、`ebscohost.com`、`ebsco.zone`、`epnet.com`、`ebsco.net` 直连分流规则，彻底避免校外代理 IP 触发 CARSI Error 103。
+这是一套完全通用、不限高校、零个人隐私硬编码的**校园网正版论文“无清单顶刊召回 + 并行精筛 + 前置 10 秒集中热身 + 纯 HTTP 优先双轨高速下载 + 每 10 篇流式质检”工作流**。
+v3.4 基于多库真机实测与速度对比，全面打通 **运筹/IE + 计算机/算法 + 工科/制造/自动化** 全学科顶刊，并按**“能纯 HTTP 绝不走浏览器、能原生零滞后期绝不绕聚合站”**的原则落地最优路由：
+- **新增 `SIAM`（`10.1137/*`）与 `ACM`（`10.1145/*`）官网直连通道**：实测两家纯 HTTP 均在 Cloudflare 边缘返回 `403 challenge`，v3.4 将其纳入 10 秒 `warmup --open` 与 Turnstile 自动脱离机制，过验证后原生 `/doi/pdf/{doi}` 1–2 秒/篇直拉 `SIOPT / SICOMP / SIDMA / JACM / TALG / TOMS / KDD / SODA` 原版现刊 PDF（0 滞后期）；
+- **新增 `ProQuest` 历史回溯 + `PQDT` 博硕士论文通道 & 年份感知智能分流**：实测华科 ProQuest 零验证码（3.5s/篇）且 OR/MS 覆盖 `1986–2009`、POM 覆盖 `1999–2012`，与 EBSCO（`1998–present` / POM `2006–present`）完美互补——`year>=1998` INFORMS 自动优先 **EBSCO**（0 滞后期），`1986–1997` 老经典 INFORMS 与 `1999–2005` 老 POM 自动优先 **ProQuest**，单篇漏网再回退 6 源 OA；
+- **新增 `cs-algo`（24 刊计算机/算法顶刊）与 `engineering`（20 刊工科/自动化/制造顶刊）预设**：连同扩充至 44 刊的 `or-ie`（补齐 `MSOM`、`POM`）及 `or-ml`/`routing-bpc`/`scheduling`，6 大预设覆盖工科、计算机、算法、运筹与管理科学全领域（计算机/AI 顶会 NeurIPS/ICML/ICLR/AAAI/CVPR/ACL/LIPIcs/JMLR/JAIR 均走 `DirectOAChannel` 纯 HTTP 极速直下）。
 
-v3.2 核心底座特性完整保留：
+v3.3 特性（EBSCOhost 零滞后期 INFORMS 全家桶通道）与 v3.2 核心底座完整保留：
 - **英文首页标题有序双词门禁 + 全通道落盘前 SHA-256 防重**：杜绝同作者后续论文因在 Page 2–3 引用前作标题或共享词袋而被误判放行，且所有 HTTP/浏览器通道落盘前实时拦截重复 SHA-256；OA 候选标题匹配升级为严格双向 Jaccard（`>= 0.72`）；
 - **顶刊召回引擎大幅加固（`campus_dl.py discover`）**：`or-ie` 扩充至 42 刊（补齐 `TS` / `IJOO` / `TRB/C/E` / `MOR` / `SIOPT` / `ORP` / `EJTL`），新增 **`or-ml`**（OR+AI/ML 顶刊：`AIJ`/`JAIR`/`JMLR`/`TPAMI`/`AAAI`）与 **`routing-bpc`** 预设；8-ISSN 合并批量查询 + Crossref 429/5xx 指数退避重试 + 自动过滤 `.cd` 伴随代码 DOI + 种子论文**后向参考文献与共引挖掘** + `failed_requests` 遥测；
 - **纯 HTTP 开放通道升级（`DirectOAChannel` + 6 路合法 OA 瀑布）**：原生支持清单直连 `pdf_url`/`oa_pdf_url`（JMLR、NeurIPS、ICML、AAAI、arXiv 等顶会/OA 期刊直下），未订阅出版商 OA 瀑布升级为 **`manifest oa_pdf_url → Unpaywall API → OpenAlex → Optimization-Online → HAL → arXiv`**；

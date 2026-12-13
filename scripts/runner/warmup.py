@@ -11,7 +11,7 @@ from typing import Any
 from .browser import find_chrome_executable
 from .browser_channels import _lookup_paper_id
 
-WARMUP_CHANNEL_ORDER: tuple[str, ...] = ("elsevier", "tf", "wiley", "sage", "cnki")
+WARMUP_CHANNEL_ORDER: tuple[str, ...] = ("elsevier", "tf", "wiley", "siam", "acm", "sage", "cnki")
 
 WARMUP_HINTS: dict[str, tuple[str, str]] = {
     "elsevier": (
@@ -24,6 +24,14 @@ WARMUP_HINTS: dict[str, tuple[str, str]] = {
     ),
     "wiley": (
         "Wiley Online Library",
+        "勾选一次 Cloudflare 人机验证，直到看到论文正文加载完成",
+    ),
+    "siam": (
+        "SIAM Publications",
+        "勾选一次 Cloudflare 人机验证，直到看到论文正文加载完成",
+    ),
+    "acm": (
+        "ACM Digital Library",
         "勾选一次 Cloudflare 人机验证，直到看到论文正文加载完成",
     ),
     "sage": (
@@ -48,6 +56,10 @@ def _build_warmup_url(channel: str, paper: dict[str, Any], pii_map: dict[str, st
         return f"https://www.tandfonline.com/doi/full/{doi}" if doi else "https://www.tandfonline.com/"
     if channel == "wiley":
         return f"https://onlinelibrary.wiley.com/doi/{doi}" if doi else "https://onlinelibrary.wiley.com/"
+    if channel == "siam":
+        return f"https://epubs.siam.org/doi/{doi}" if doi else "https://epubs.siam.org/"
+    if channel == "acm":
+        return f"https://dl.acm.org/doi/{doi}" if doi else "https://dl.acm.org/"
     if channel == "sage":
         return (paper.get("url") or "").strip() or "https://sage.cnpereading.com/"
     if channel == "cnki":

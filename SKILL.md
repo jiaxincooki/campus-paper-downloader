@@ -1,15 +1,15 @@
 ---
 name: campus-paper-downloader
 description: >-
-  v3.3 compliant campus-network top-journal discovery & batch PDF downloading
+  v3.4 compliant campus-network top-journal discovery & batch PDF downloading
   (Triggers: 下载论文, 批量下载, 下文献, 检索并下载, 找顶刊文献, 补文献, 校园网下载,
-  知网下载, CNKI, EBSCO, 文献清单下载, download papers, batch download PDFs, discover literature).
-  Supports topic-only discovery (OR/IE, OR+ML, Routing/BPC presets + snowball), any input
-  list, EBSCOhost full-text channel (INFORMS->EBSCO->OA), DirectOA + 6-source Unpaywall/OA waterfall,
-  CDP dual-track engine, and 10-paper flash QA.
+  知网下载, CNKI, EBSCO, ProQuest, SIAM, ACM, 文献清单下载, download papers, batch download PDFs, discover literature).
+  Supports topic-only discovery (OR/IE 44+, OR+ML, CS-Algo, Engineering, Routing/BPC, Scheduling presets + snowball),
+  any input list, HTTP-first + TDM + CDP dual-track engine (SIAM, ACM, EBSCOhost, ProQuest backfiles/PQDT,
+  INFORMS/SAGE year-aware waterfall), DirectOA + 6-source OA, and 10-paper flash QA.
 ---
 
-# Campus Paper Downloader (v3.3 Discovery + EBSCOhost + DirectOA/Unpaywall + Dual-Track Engine + Streaming QA)
+# Campus Paper Downloader (v3.4 Discovery + HTTP-First + SIAM/ACM/EBSCO/ProQuest + Dual-Track Engine + Streaming QA)
 
 Streamlined, compliant workflow for discovering and batch-downloading authentic
 publisher PDFs on a university campus network without disturbing the user's normal
@@ -24,7 +24,7 @@ or asks to discover & download top-journal literature for a research topic witho
 
 0. **Stage 0 (Optional — Topic-Only Mode, No Input List) — Top-Journal Discovery + Parallel `flash` Abstract Screening**
    - When the user gives a **research topic** (e.g., "last 10 years of top-journal 1D cutting stock algorithms" or "BPC + ML") instead of a list:
-   - Run `campus_dl.py discover` to scan top-journal ISSN whitelists (`--preset or-ie` [42 journals incl. TS/IJOO/TRB/TRC/TRE/MOR/SIOPT], `or-ml` [OR+AI/ML top journals incl. AIJ/JAIR/JMLR/TPAMI/AAAI], `routing-bpc` [VRP/BPC core], `scheduling`, or custom `--issns`) via 8-ISSN batched Crossref queries with automatic 429/5xx exponential backoff + `.cd` companion-code DOI auto-filtering + optional OpenAlex + OpenCitations/Semantic Scholar forward citation **and backward reference/co-citation** snowballing from classic seed DOIs + Semantic Scholar batch abstract enrichment, cross-checked against an existing `.bib` file (`--exclude-bib`) with `failed_requests` telemetry in `discover_stats.json`:
+   - Run `campus_dl.py discover` to scan top-journal ISSN whitelists (`--preset or-ie` [44 journals incl. TS/MSOM/POM/IJOO/TRB/TRC/TRE/MOR/SIOPT], `or-ml` [OR+AI/ML], `cs-algo` [24 CS/Algorithms journals incl. JACM/SICOMP/TALG/Algorithmica/TOMS/TEVC], `engineering` [20 Engineering/Automation/Manufacturing journals incl. Automatica/TAC/TASE/TII/TIE/TITS/JMS/RCIM], `routing-bpc`, `scheduling`, or custom `--issns`) via 8-ISSN batched Crossref queries with automatic 429/5xx exponential backoff + `.cd` companion-code DOI auto-filtering + optional OpenAlex + OpenCitations/Semantic Scholar forward citation **and backward reference/co-citation** snowballing from classic seed DOIs + Semantic Scholar batch abstract enrichment, cross-checked against an existing `.bib` file (`--exclude-bib`) with `failed_requests` telemetry in `discover_stats.json`:
      ```powershell
      uv run --project "<SKILL_DIR>" python "<SKILL_DIR>/scripts/campus_dl.py" discover `
        --queries "cutting stock,one-dimensional cutting,arc-flow,branch-and-price cutting" `
@@ -86,9 +86,10 @@ or asks to discover & download top-journal literature for a research topic witho
        runs pure-HTTP channels (`springer`, `direct_oa`, domain-concurrent `cn_oa`, TDM,
        and the **6-source legal OA waterfall** `manifest oa_pdf_url -> Unpaywall -> OpenAlex
        -> Optimization-Online -> HAL -> arXiv`) in parallel with single-owner Chrome channels
-       ordered cooldown-first (`ieee` -> `informs` -> `ebsco` -> `elsevier` -> `tf` -> `wiley` -> `sage`
-       -> `cnki`), automatically cascading unsubscribed INFORMS 403s into **campus EBSCOhost
-       (`research.ebsco.com`) authentic publisher PDFs** before falling back to 6-source OA,
+       ordered cooldown-first (`ieee` -> `informs` -> `ebsco` -> `proquest` -> `elsevier` -> `tf` -> `wiley` -> `siam` -> `acm` -> `sage`
+       -> `cnki`), automatically cascading unsubscribed INFORMS 403s (and SAGE/POM backfile misses) via a
+       **year-aware optimal waterfall** (`year>=1998` INFORMS -> **EBSCOhost** 0-embargo PDF; `1986–1997` INFORMS &
+       `1999–2005` POM -> **ProQuest** backfile PDF; misses -> 6-source OA),
        keeps pure-HTTP tracks running to completion even if Chrome detaches on
        Turnstile, recovers automatically from Playwright `Execution context was destroyed`
        errors, isolates single-channel errors, backfills any orphan pending PDFs on restart,
@@ -322,7 +323,8 @@ on any new machine:
    only with user consent + config backup—add publisher domains
    (`sciencedirect.com`, `elsevier.com`, `els-cdn.com`, `sciencedirectassets.com`,
    `tandfonline.com`, `taylorfrancis.com`, `informs.org`, `ebsco.com`, `ebscohost.com`,
-   `ebsco.zone`, `epnet.com`, `ebsco.net`, `doi.org`,
+   `ebsco.zone`, `epnet.com`, `ebsco.net`, `siam.org`, `acm.org`, `proquest.com`,
+   `proquest.umi.com`, `doi.org`,
    `springer.com`, `springernature.com`, `ieee.org`, `wiley.com`,
    `sagepub.com`, `cnpereading.com`) to `DIRECT` while leaving Google/AI proxy
    rules untouched.

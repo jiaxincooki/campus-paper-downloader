@@ -109,6 +109,36 @@ PUBLISHER_QUOTAS: dict[str, PublisherQuota] = {
         workers=1,
         timeout_ms=30_000,
     ),
+    "proquest": PublisherQuota(
+        name="proquest",
+        origin_url="https://www.proquest.com/",
+        max_per_window=200,
+        batch_size=1,
+        pause_seconds=1.6,
+        cooldown_seconds=15 * 60,
+        workers=1,
+        timeout_ms=30_000,
+    ),
+    "siam": PublisherQuota(
+        name="siam",
+        origin_url="https://epubs.siam.org/",
+        max_per_window=250,
+        batch_size=1,
+        pause_seconds=1.2,
+        cooldown_seconds=15 * 60,
+        workers=1,
+        timeout_ms=30_000,
+    ),
+    "acm": PublisherQuota(
+        name="acm",
+        origin_url="https://dl.acm.org/",
+        max_per_window=250,
+        batch_size=1,
+        pause_seconds=1.2,
+        cooldown_seconds=15 * 60,
+        workers=1,
+        timeout_ms=30_000,
+    ),
     "cn_oa": PublisherQuota(
         name="cn_oa",
         origin_url="",
@@ -205,6 +235,6 @@ CHINESE_OA_PORTALS: tuple[ChinesePortalSpec, ...] = (
 )
 
 HTTP_TRACK_PUBLISHERS = frozenset({"springer", "cn_oa", "direct_oa", "openalex_oa", "elsevier_tdm", "wiley_tdm"})
-# Start cooldown-constrained (IEEE 18m, Elsevier 18m) & fast-probe (INFORMS -> EBSCO -> OpenAlex) channels FIRST
-# so cooldown timers and OpenAlex background threads overlap with T&F / Wiley / SAGE / CNKI for free.
-BROWSER_TRACK_ORDER = ("ieee", "informs", "ebsco", "elsevier", "tf", "wiley", "sage", "cnki")
+# Start cooldown-constrained (IEEE 18m, Elsevier 18m) & fast-probe (INFORMS -> EBSCO/ProQuest -> OpenAlex) channels FIRST
+# so cooldown timers and OpenAlex background threads overlap with T&F / Wiley / SIAM / ACM / SAGE / CNKI for free.
+BROWSER_TRACK_ORDER = ("ieee", "informs", "ebsco", "proquest", "elsevier", "tf", "wiley", "siam", "acm", "sage", "cnki")

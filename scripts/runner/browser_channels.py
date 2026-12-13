@@ -252,7 +252,7 @@ def _run_direct_browser_pdf_channel(
     browser.ensure_tab(channel, quota.origin_url, background=True)
     downloaded = 0
     rerouted_oa = 0
-    is_turnstile_channel = channel in {"tf", "wiley"}
+    is_turnstile_channel = channel in {"tf", "wiley", "siam", "acm"}
 
     for paper in papers:
         if has_qa_stop_signal(workspace):
@@ -332,6 +332,96 @@ def _run_direct_browser_pdf_channel(
     return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "done"}
 
 
+def run_proquest_batch(
+    browser: Any,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    enable_oa_fallback: bool = True,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download historical INFORMS/POM backfiles & PQDT theses via campus ProQuest (www.proquest.com)."""
+    if not papers:
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    quota = PUBLISHER_QUOTAS["proquest"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+
+    if not hasattr(browser, "proquest_probe_session") or not hasattr(browser, "proquest_fetch_pdf"):
+        state.set_channel_unsubscribed("proquest", "proquest_client_unsupported")
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason="proquest_unsupported_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], "proquest_client_unsupported")
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": "proquest_client_unsupported", "rerouted_oa": rerouted_oa}
+
+    probe = browser.proquest_probe_session("proquest", timeout_ms=quota.timeout_ms)
+    account_id = str(probe.get("account_id") or "").strip()
+    if not probe.get("authenticated"):
+        reason = str(probe.get("reason") or "proquest_unauthenticated")
+        state.set_channel_unsubscribed("proquest", reason)
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason=f"{reason}_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], reason)
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": reason, "rerouted_oa": rerouted_oa}
+
+    downloaded = 0
+    rerouted_oa = 0
+    for paper in papers:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "qa_early_stop"}
+
+        res = browser.proquest_fetch_pdf("proquest", account_id, paper, timeout_ms=quota.timeout_ms)
+        if res.ok and b"%PDF-" in res.body_bytes[:1024]:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
+            if ok:
+                sha = hashlib.sha256(res.body_bytes).hexdigest()
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "proquest", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                    downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+        elif res.status == 429:
+            state.set_channel_cooling("proquest", quota.cooldown_seconds, "proquest_http_429")
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "cooling", "reason": "proquest_http_429"}
+        elif (
+            res.status == 401
+            or res.error in ("proquest_session_expired", "proquest_challenge")
+            or _is_challenge(res.status, res.text_preview)
+        ):
+            browser.bring_to_front("proquest")
+            reason = res.error or f"proquest_auth_{res.status}"
+            state.set_channel_blocked_human("proquest", reason, res.url)
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+        elif res.status == 404 or (res.error or "").startswith(("proquest_not_found", "proquest_no_pdf")):
+            if enable_oa_fallback:
+                state.reroute_paper(paper["index"], "openalex_oa", reason="proquest_not_found_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_failed(paper["index"], res.error or "proquest_not_found")
+        else:
+            state.mark_failed(paper["index"], res.error or f"proquest_http_{res.status}")
+
+        if pause > 0:
+            time.sleep(pause)
+
+    return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "done"}
+
+
 def run_tf_batch(
     browser: BrowserClient,
     papers: list[dict[str, Any]],
@@ -365,6 +455,50 @@ def run_wiley_batch(
         channel="wiley",
         url_builder=lambda doi: f"https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
         challenge_url_builder=lambda doi: f"https://onlinelibrary.wiley.com/doi/{doi}",
+        browser=browser,
+        papers=papers,
+        workspace=workspace,
+        state=state,
+        emitter=emitter,
+        pause_seconds=pause_seconds,
+    )
+
+
+def run_siam_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download SIAM (10.1137/*) journals such as SIOPT/SICOMP/SIDMA via native Atypon PDF endpoint."""
+    return _run_direct_browser_pdf_channel(
+        channel="siam",
+        url_builder=lambda doi: f"https://epubs.siam.org/doi/pdf/{doi}?download=true",
+        challenge_url_builder=lambda doi: f"https://epubs.siam.org/doi/{doi}",
+        browser=browser,
+        papers=papers,
+        workspace=workspace,
+        state=state,
+        emitter=emitter,
+        pause_seconds=pause_seconds,
+    )
+
+
+def run_acm_batch(
+    browser: BrowserClient,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download ACM Digital Library (10.1145/*) journals/proceedings via native /doi/pdf/ endpoint."""
+    return _run_direct_browser_pdf_channel(
+        channel="acm",
+        url_builder=lambda doi: f"https://dl.acm.org/doi/pdf/{doi}",
+        challenge_url_builder=lambda doi: f"https://dl.acm.org/doi/{doi}",
         browser=browser,
         papers=papers,
         workspace=workspace,
@@ -443,6 +577,15 @@ def run_ieee_batch(
     return {"downloaded": downloaded, "stop_kind": "done"}
 
 
+def _parse_paper_year(paper: dict[str, Any]) -> int:
+    raw = str(paper.get("year") or "").strip()
+    m = re.search(r"(19\d{2}|20\d{2})", raw)
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"(19\d{2}|20\d{2})", str(paper.get("journal_info") or ""))
+    return int(m2.group(1)) if m2 else 0
+
+
 def run_sage_batch(
     browser: BrowserClient,
     papers: list[dict[str, Any]],
@@ -450,6 +593,7 @@ def run_sage_batch(
     state: RunState,
     emitter: BatchEmitter,
     enable_ebsco_fallback: bool = False,
+    enable_proquest_fallback: bool = False,
     enable_oa_fallback: bool = False,
     pause_seconds: float | None = None,
 ) -> dict[str, Any]:
@@ -458,27 +602,49 @@ def run_sage_batch(
     browser.ensure_tab("sage", quota.origin_url, background=True)
     downloaded = 0
     rerouted_ebsco = 0
+    rerouted_proquest = 0
     rerouted_oa = 0
+
+    def _reroute_sage_miss(paper_obj: dict[str, Any], tag: str) -> None:
+        nonlocal rerouted_ebsco, rerouted_proquest, rerouted_oa
+        yr = _parse_paper_year(paper_obj)
+        proquest_usable = (
+            enable_proquest_fallback
+            and state.get_channel_state("proquest").get("status") != "unsubscribed"
+        )
+        ebsco_usable = (
+            enable_ebsco_fallback
+            and state.get_channel_state("ebsco").get("status") != "unsubscribed"
+        )
+        # Historical POM (1999-2005) predates EBSCO EconLit (2006+) -> ProQuest covers 1999-2012 cleanly
+        if 1995 <= yr <= 2005 and proquest_usable:
+            state.reroute_paper(paper_obj["index"], "proquest", reason=f"{tag}_proquest_backfile")
+            rerouted_proquest += 1
+        elif ebsco_usable:
+            state.reroute_paper(paper_obj["index"], "ebsco", reason=f"{tag}_ebsco_fallback")
+            rerouted_ebsco += 1
+        elif proquest_usable and 1995 <= yr <= 2012:
+            state.reroute_paper(paper_obj["index"], "proquest", reason=f"{tag}_proquest_fallback")
+            rerouted_proquest += 1
+        elif enable_oa_fallback:
+            state.reroute_paper(paper_obj["index"], "openalex_oa", reason=f"{tag}_oa_fallback")
+            rerouted_oa += 1
+        else:
+            state.mark_failed(paper_obj["index"], tag)
 
     for paper in papers:
         if has_qa_stop_signal(workspace):
             return {
                 "downloaded": downloaded,
                 "rerouted_ebsco": rerouted_ebsco,
+                "rerouted_proquest": rerouted_proquest,
                 "rerouted_oa": rerouted_oa,
                 "stop_kind": "qa_early_stop",
             }
         doi = paper.get("doi") or ""
         article_url = paper.get("url") or (f"https://sage.cnpereading.com/doi/{doi}" if doi else "")
         if not article_url:
-            if enable_ebsco_fallback and state.get_channel_state("ebsco").get("status") != "unsubscribed":
-                state.reroute_paper(paper["index"], "ebsco", reason="sage_missing_url_ebsco_fallback")
-                rerouted_ebsco += 1
-            elif enable_oa_fallback:
-                state.reroute_paper(paper["index"], "openalex_oa", reason="sage_missing_url_oa_fallback")
-                rerouted_oa += 1
-            else:
-                state.mark_failed(paper["index"], "sage_missing_url")
+            _reroute_sage_miss(paper, "sage_missing_url")
             continue
         if hasattr(browser, "sage_download_article"):
             res = browser.sage_download_article("sage", article_url, timeout_ms=quota.timeout_ms)
@@ -505,28 +671,19 @@ def run_sage_batch(
             return {
                 "downloaded": downloaded,
                 "rerouted_ebsco": rerouted_ebsco,
+                "rerouted_proquest": rerouted_proquest,
                 "rerouted_oa": rerouted_oa,
                 "stop_kind": "blocked_human",
                 "reason": f"sage_challenge_{res.status}",
             }
         else:
-            ebsco_usable = (
-                enable_ebsco_fallback
-                and state.get_channel_state("ebsco").get("status") != "unsubscribed"
-            )
-            if ebsco_usable:
-                state.reroute_paper(paper["index"], "ebsco", reason=f"sage_miss_ebsco_fallback:{res.error or res.status}")
-                rerouted_ebsco += 1
-            elif enable_oa_fallback:
-                state.reroute_paper(paper["index"], "openalex_oa", reason=f"sage_miss_oa_fallback:{res.error or res.status}")
-                rerouted_oa += 1
-            else:
-                state.mark_failed(paper["index"], res.error or f"sage_http_{res.status}")
+            _reroute_sage_miss(paper, res.error or f"sage_http_{res.status}")
         if pause > 0:
             time.sleep(pause)
     return {
         "downloaded": downloaded,
         "rerouted_ebsco": rerouted_ebsco,
+        "rerouted_proquest": rerouted_proquest,
         "rerouted_oa": rerouted_oa,
         "stop_kind": "done",
     }
@@ -539,10 +696,11 @@ def run_informs_probe_or_batch(
     state: RunState,
     emitter: BatchEmitter,
     enable_ebsco_fallback: bool = False,
+    enable_proquest_fallback: bool = False,
     enable_oa_fallback: bool = True,
     pause_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Probe 1 INFORMS article first; on 403 immediately mark unsubscribed & reroute (EBSCO publisher PDF first, then OA)."""
+    """Probe 1 INFORMS article first; on 403 route year>=1998 to EBSCO (0 embargo) and 1986-1997 backfiles to ProQuest."""
     if not papers:
         return {"downloaded": 0, "stop_kind": "done"}
     quota = PUBLISHER_QUOTAS["informs"]
@@ -560,12 +718,25 @@ def run_informs_probe_or_batch(
             enable_ebsco_fallback
             and state.get_channel_state("ebsco").get("status") != "unsubscribed"
         )
+        proquest_usable = (
+            enable_proquest_fallback
+            and state.get_channel_state("proquest").get("status") != "unsubscribed"
+        )
         rerouted_ebsco = 0
+        rerouted_proquest = 0
         rerouted_oa = 0
         for p in papers:
-            if ebsco_usable:
+            yr = _parse_paper_year(p)
+            # EBSCO INFORMS full text starts in 1998; ProQuest ABI/INFORM covers OR/MS backfiles 1986-2009
+            if 1980 <= yr <= 1997 and proquest_usable:
+                state.reroute_paper(p["index"], "proquest", reason="informs_pre1998_proquest_backfile")
+                rerouted_proquest += 1
+            elif ebsco_usable:
                 state.reroute_paper(p["index"], "ebsco", reason="informs_unsubscribed_ebsco_fallback")
                 rerouted_ebsco += 1
+            elif proquest_usable and 1980 <= yr <= 2009:
+                state.reroute_paper(p["index"], "proquest", reason="informs_unsubscribed_proquest_fallback")
+                rerouted_proquest += 1
             elif enable_oa_fallback:
                 state.reroute_paper(p["index"], "openalex_oa", reason="informs_unsubscribed_oa_fallback")
                 rerouted_oa += 1
@@ -576,6 +747,7 @@ def run_informs_probe_or_batch(
             "stop_kind": "unsubscribed",
             "reason": f"probe_http_{res.status}",
             "rerouted_ebsco": rerouted_ebsco,
+            "rerouted_proquest": rerouted_proquest,
             "rerouted_oa": rerouted_oa,
         }
 
@@ -709,6 +881,96 @@ def run_ebsco_batch(
                 state.mark_failed(paper["index"], res.error or "ebsco_not_found")
         else:
             state.mark_failed(paper["index"], res.error or f"ebsco_http_{res.status}")
+
+        if pause > 0:
+            time.sleep(pause)
+
+    return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "done"}
+
+
+def run_proquest_batch(
+    browser: Any,
+    papers: list[dict[str, Any]],
+    workspace: Path,
+    state: RunState,
+    emitter: BatchEmitter,
+    enable_oa_fallback: bool = True,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Download historical INFORMS/POM backfiles & PQDT theses via campus ProQuest (www.proquest.com)."""
+    if not papers:
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    quota = PUBLISHER_QUOTAS["proquest"]
+    pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
+
+    if not hasattr(browser, "proquest_probe_session") or not hasattr(browser, "proquest_fetch_pdf"):
+        state.set_channel_unsubscribed("proquest", "proquest_client_unsupported")
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason="proquest_unsupported_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], "proquest_client_unsupported")
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": "proquest_client_unsupported", "rerouted_oa": rerouted_oa}
+
+    probe = browser.proquest_probe_session("proquest", timeout_ms=quota.timeout_ms)
+    account_id = str(probe.get("account_id") or "").strip()
+    if not probe.get("authenticated"):
+        reason = str(probe.get("reason") or "proquest_unauthenticated")
+        state.set_channel_unsubscribed("proquest", reason)
+        rerouted_oa = 0
+        for p in papers:
+            if enable_oa_fallback:
+                state.reroute_paper(p["index"], "openalex_oa", reason=f"{reason}_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_unavailable(p["index"], reason)
+        return {"downloaded": 0, "stop_kind": "unsubscribed", "reason": reason, "rerouted_oa": rerouted_oa}
+
+    downloaded = 0
+    rerouted_oa = 0
+    for paper in papers:
+        if has_qa_stop_signal(workspace):
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "qa_early_stop"}
+
+        res = browser.proquest_fetch_pdf("proquest", account_id, paper, timeout_ms=quota.timeout_ms)
+        if res.ok and b"%PDF-" in res.body_bytes[:1024]:
+            ok, pages, msg = campus_dl.PDFVerifier.verify_bytes(res.body_bytes, paper)
+            if ok:
+                sha = hashlib.sha256(res.body_bytes).hexdigest()
+                dup_of = state.find_duplicate_sha256(sha, exclude_index=int(paper["index"]))
+                if dup_of is not None:
+                    state.mark_failed(paper["index"], f"duplicate_sha256_of_#{dup_of}")
+                else:
+                    saved = campus_dl.save_atomic(workspace, paper, res.body_bytes)
+                    rel = f"{paper['folder']}/{paper['filename']}"
+                    state.mark_downloaded(paper["index"], "proquest", rel, sha, pages, msg)
+                    emitter.record_landed(paper, saved, res.body_bytes, pages, True, msg)
+                    downloaded += 1
+            else:
+                state.mark_failed(paper["index"], msg)
+        elif res.status == 429:
+            state.set_channel_cooling("proquest", quota.cooldown_seconds, "proquest_http_429")
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "cooling", "reason": "proquest_http_429"}
+        elif (
+            res.status == 401
+            or res.error in ("proquest_session_expired", "proquest_challenge")
+            or _is_challenge(res.status, res.text_preview)
+        ):
+            browser.bring_to_front("proquest")
+            reason = res.error or f"proquest_auth_{res.status}"
+            state.set_channel_blocked_human("proquest", reason, res.url)
+            return {"downloaded": downloaded, "rerouted_oa": rerouted_oa, "stop_kind": "blocked_human", "reason": reason, "tab_url": res.url}
+        elif res.status == 404 or (res.error or "").startswith(("proquest_not_found", "proquest_no_pdf")):
+            if enable_oa_fallback:
+                state.reroute_paper(paper["index"], "openalex_oa", reason="proquest_not_found_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_failed(paper["index"], res.error or "proquest_not_found")
+        else:
+            state.mark_failed(paper["index"], res.error or f"proquest_http_{res.status}")
 
         if pause > 0:
             time.sleep(pause)

@@ -19,12 +19,15 @@ from .browser import (
     launch_dedicated_chrome,
 )
 from .browser_channels import (
+    run_acm_batch,
     run_cnki_batch,
     run_ebsco_batch,
     run_elsevier_batch,
     run_ieee_batch,
     run_informs_probe_or_batch,
+    run_proquest_batch,
     run_sage_batch,
+    run_siam_batch,
     run_tf_batch,
     run_wiley_batch,
 )
@@ -260,8 +263,11 @@ def cmd_engine(args: argparse.Namespace) -> None:
     allowed_channels: set[str] | None = None
     if args.publishers:
         allowed_channels = {x.strip().lower() for x in args.publishers.split(",") if x.strip()}
-        if ("informs" in allowed_channels or "sage" in allowed_channels) and not getattr(args, "skip_ebsco", False):
-            allowed_channels.add("ebsco")
+        if "informs" in allowed_channels or "sage" in allowed_channels:
+            if not getattr(args, "skip_ebsco", False):
+                allowed_channels.add("ebsco")
+            if not getattr(args, "skip_proquest", False):
+                allowed_channels.add("proquest")
 
     # Auto-promote Elsevier / Wiley pending items to official pure-HTTP TDM channels if user configured free API tokens
     tdm_creds = {} if getattr(args, "no_tdm", False) else load_tdm_credentials()
@@ -387,6 +393,10 @@ def cmd_engine(args: argparse.Namespace) -> None:
             return run_tf_batch(client, items, ws, state, emitter)
         if channel == "wiley":
             return run_wiley_batch(client, items, ws, state, emitter)
+        if channel == "siam":
+            return run_siam_batch(client, items, ws, state, emitter)
+        if channel == "acm":
+            return run_acm_batch(client, items, ws, state, emitter)
         if channel == "ieee":
             return run_ieee_batch(client, items, ieee_map, ws, state, emitter)
         if channel == "sage":
@@ -397,6 +407,7 @@ def cmd_engine(args: argparse.Namespace) -> None:
                 state,
                 emitter,
                 enable_ebsco_fallback=not getattr(args, "skip_ebsco", False),
+                enable_proquest_fallback=not getattr(args, "skip_proquest", False),
                 enable_oa_fallback=not args.skip_oa,
             )
         if channel == "informs":
@@ -407,10 +418,20 @@ def cmd_engine(args: argparse.Namespace) -> None:
                 state,
                 emitter,
                 enable_ebsco_fallback=not getattr(args, "skip_ebsco", False),
+                enable_proquest_fallback=not getattr(args, "skip_proquest", False),
                 enable_oa_fallback=not args.skip_oa,
             )
         if channel == "ebsco":
             return run_ebsco_batch(
+                client,
+                items,
+                ws,
+                state,
+                emitter,
+                enable_oa_fallback=not args.skip_oa,
+            )
+        if channel == "proquest":
+            return run_proquest_batch(
                 client,
                 items,
                 ws,
@@ -695,7 +716,12 @@ def register_v2_subcommands(sub: argparse._SubParsersAction) -> dict[str, Any]:
     p_eng.add_argument(
         "--skip-ebsco",
         action="store_true",
-        help="Skip campus EBSCOhost (research.ebsco.com) fallback when INFORMS direct subscription returns 403",
+        help="Skip campus EBSCOhost (research.ebsco.com) fallback when INFORMS/SAGE misses occur",
+    )
+    p_eng.add_argument(
+        "--skip-proquest",
+        action="store_true",
+        help="Skip campus ProQuest (www.proquest.com) historical backfile fallback (pre-1998 INFORMS / 1999-2005 POM)",
     )
     p_eng.add_argument("--no-tdm", action="store_true", help="Disable official Elsevier/Wiley TDM pure-HTTP channels even if tokens are configured")
     p_eng.add_argument("--skip-resolve", action="store_true", help="Skip Crossref PII / IEEE arnumber pre-resolution")

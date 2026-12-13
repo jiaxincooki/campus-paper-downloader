@@ -383,6 +383,8 @@ _EBSCO_STOPWORDS = frozenset({
 _EBSCO_OPID_RE = re.compile(r"^/c/([a-zA-Z0-9_-]{3,32})(?:/|$)")
 _EBSCO_RECORD_ID_RE = re.compile(r"/c/[a-zA-Z0-9_-]{3,32}/(?:viewer/pdf|details)/([a-zA-Z0-9_-]{4,48})(?:/|\?|$)")
 _EBSCO_AUTH_BLOCK_MARKERS = ("login.ebsco.com", "webauth/login", "shibboleth", "/cas/login", "idp.")
+_PROQUEST_DOCVIEW_RE = re.compile(r"/docview/(\d{6,20})(?:/|\?|$)")
+_PROQUEST_AUTH_BLOCK_MARKERS = ("/login", "shibboleth", "wayf", "/cas/login", "ezproxy")
 
 
 def _fold_ascii_simple(text: str) -> str:
@@ -462,6 +464,45 @@ def pick_best_ebsco_search_result(
             best_score = score
             best_cand = {**cand, "record_id": rec_id}
     return best_cand
+
+
+def extract_proquest_account_id(url: str) -> str:
+    """Extract institutional accountid from an authenticated https://www.proquest.com/...?accountid=11524 URL."""
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if not (host == "www.proquest.com" or host.endswith(".proquest.com")):
+        return ""
+    qs = urllib.parse.parse_qs(parsed.query or "")
+    vals = qs.get("accountid") or []
+    aid = (vals[0] if vals else "").strip()
+    return aid if aid.isdigit() else ""
+
+
+def extract_proquest_docview_id(url: str) -> str:
+    """Extract ProQuest numeric docview ID from /docview/{id}/... URLs."""
+    if not url:
+        return ""
+    m = _PROQUEST_DOCVIEW_RE.search(url.strip())
+    return m.group(1) if m else ""
+
+
+def pick_best_proquest_search_result(
+    paper: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Pick the best matching ProQuest candidate by exact DOI or strict bidirectional title match."""
+    normalized: list[dict[str, Any]] = []
+    for c in candidates or []:
+        doc_id = str(c.get("doc_id") or "").strip() or extract_proquest_docview_id(c.get("href") or "")
+        if not doc_id:
+            continue
+        normalized.append({**c, "record_id": doc_id, "doc_id": doc_id})
+    hit = pick_best_ebsco_search_result(paper, normalized)
+    if hit:
+        hit["doc_id"] = hit["record_id"]
+    return hit
 
 
 def pick_best_cnki_search_result(paper: dict[str, Any], candidates: list[dict[str, str]]) -> str:
@@ -1095,3 +1136,204 @@ class PlaywrightCDPClient:
             return BrowserFetchResult(ok=False, status=404, url=viewer_url, error=f"ebsco_no_pdf:{exc}")
 
         return BrowserFetchResult(ok=False, status=404, url=viewer_url, error="ebsco_no_pdf")
+
+    def proquest_probe_session(self, key: str = "proquest", timeout_ms: int = 25_000) -> dict[str, Any]:
+        """Probe https://www.proquest.com/ on campus IP to auto-detect institutional accountid (no login bypass)."""
+        self.ensure_tab(key, "https://www.proquest.com/", background=True)
+        page = self._tabs[key]
+        cur_url = str(page.url or "")
+        aid = extract_proquest_account_id(cur_url)
+        if aid:
+            return {"authenticated": True, "account_id": aid, "url": cur_url, "reason": "ok"}
+
+        try:
+            page.goto("https://www.proquest.com/", wait_until="domcontentloaded", timeout=timeout_ms)
+        except Exception as exc:
+            return {"authenticated": False, "account_id": "", "url": str(page.url or ""), "reason": f"proquest_nav_err:{exc}"}
+
+        deadline = time.monotonic() + min(12.0, max(4.0, timeout_ms / 1000.0))
+        while time.monotonic() < deadline:
+            cur_url = str(page.url or "")
+            aid = extract_proquest_account_id(cur_url)
+            if aid:
+                return {"authenticated": True, "account_id": aid, "url": cur_url, "reason": "ok"}
+            body_snip = ""
+            try:
+                body_snip = page.evaluate("() => (document.body ? document.body.innerText.slice(0, 800) : '')") or ""
+            except Exception:
+                body_snip = ""
+            if "访问权限提供者" in body_snip or "access provided by" in body_snip.lower():
+                return {"authenticated": True, "account_id": aid or "campus", "url": cur_url, "reason": "ok"}
+            low = cur_url.lower()
+            if any(m in low for m in _PROQUEST_AUTH_BLOCK_MARKERS) and "accountid=" not in low:
+                return {"authenticated": False, "account_id": "", "url": cur_url, "reason": "proquest_login_required"}
+            page.wait_for_timeout(400)
+
+        return {"authenticated": False, "account_id": "", "url": str(page.url or ""), "reason": "proquest_unauthenticated"}
+
+    def _proquest_search_doc_id(
+        self,
+        page: Any,
+        account_id: str,
+        paper: dict[str, Any],
+        timeout_ms: int = 25_000,
+    ) -> tuple[str, str]:
+        """Resolve a ProQuest docview ID by exact DOI or title phrase search."""
+        explicit_id = (paper.get("proquest_doc_id") or "").strip() or extract_proquest_docview_id(paper.get("url") or "")
+        if explicit_id:
+            return explicit_id, ""
+
+        doi = (paper.get("doi") or "").strip()
+        raw_title = re.sub(r'["\r\n\t]+', " ", (paper.get("title") or "")).strip()
+        clean_title = re.sub(r"\s+", " ", raw_title)[:160].strip()
+
+        queries: list[str] = []
+        if doi:
+            queries.append(f'"{doi}"')
+        if clean_title:
+            queries.append(f'ti("{clean_title}")')
+        if not queries:
+            return "", "proquest_missing_query"
+
+        aid_qs = f"?accountid={account_id}" if account_id and account_id.isdigit() else ""
+        base_url = f"https://www.proquest.com/{aid_qs}"
+
+        for query in queries:
+            try:
+                page.goto(base_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                pass
+            cur_url = str(page.url or "")
+            if any(m in cur_url.lower() for m in _PROQUEST_AUTH_BLOCK_MARKERS) and "accountid=" not in cur_url.lower():
+                return "", "proquest_session_expired"
+
+            try:
+                box = page.locator("textarea#searchTerm, input#searchTerm, input[type='search'], [role='searchbox']").first
+                box.wait_for(state="visible", timeout=min(12_000, timeout_ms))
+                box.fill(query)
+                box.press("Enter")
+            except Exception as exc:
+                return "", f"proquest_searchbox_err:{exc}"
+
+            deadline = time.monotonic() + min(14.0, max(5.0, timeout_ms / 1000.0))
+            while time.monotonic() < deadline:
+                state_info = page.evaluate(
+                    """() => {
+                        const links = document.querySelectorAll('a[href*="/docview/"]');
+                        const body = (document.body ? document.body.innerText.slice(0, 1500) : '');
+                        const noRes = /0 results|found 0|找到\\s*0\\s*条|未找到/i.test(body);
+                        const chal = /cloudflare|turnstile|captcha|verify you are human/i.test(body);
+                        return { count: links.length, noRes, chal };
+                    }"""
+                )
+                if state_info.get("chal"):
+                    return "", "proquest_challenge"
+                if int(state_info.get("count") or 0) > 0 or state_info.get("noRes"):
+                    break
+                page.wait_for_timeout(350)
+
+            candidates = page.evaluate(
+                """() => {
+                    const items = Array.from(document.querySelectorAll('li.resultItem, div.resultItem, article'));
+                    const seen = new Set();
+                    const out = [];
+                    for (const item of items) {
+                        const links = Array.from(item.querySelectorAll('a[href*="/docview/"]'));
+                        if (!links.length) continue;
+                        let docId = '';
+                        let title = '';
+                        let href = '';
+                        let hasPdf = false;
+                        for (const a of links) {
+                            const h = a.getAttribute('href') || '';
+                            const m = h.match(/\\/docview\\/(\\d{6,20})/);
+                            if (m && !docId) {
+                                docId = m[1];
+                                href = h;
+                            }
+                            if (/fulltextPDF/i.test(h)) hasPdf = true;
+                            const txt = (a.innerText || '').trim();
+                            if (txt.length > title.length && !/^(全文|Full text|PDF|摘要|Abstract)/i.test(txt)) {
+                                title = txt;
+                            }
+                        }
+                        if (!docId || seen.has(docId)) continue;
+                        seen.add(docId);
+                        const snip = (item.innerText || '').slice(0, 800);
+                        if (/全文\\s*-\\s*PDF|Full text\\s*-\\s*PDF/i.test(snip)) hasPdf = true;
+                        out.push({ doc_id: docId, title, href, has_pdf: hasPdf, snippet: snip });
+                        if (out.length >= 12) break;
+                    }
+                    return out;
+                }"""
+            )
+            hit = pick_best_proquest_search_result(paper, candidates or [])
+            if hit and hit.get("doc_id"):
+                return str(hit["doc_id"]), ""
+        return "", "proquest_not_found"
+
+    def proquest_fetch_pdf(
+        self,
+        key: str,
+        account_id: str,
+        paper: dict[str, Any],
+        timeout_ms: int = 30_000,
+    ) -> BrowserFetchResult:
+        """Resolve a paper on ProQuest and pull authentic PDF bytes via signed media.proquest.com stream."""
+        page = self._tabs[key]
+        doc_id, err = self._proquest_search_doc_id(page, account_id, paper, timeout_ms=timeout_ms)
+        if not doc_id:
+            if err in ("proquest_session_expired", "proquest_challenge"):
+                return BrowserFetchResult(ok=False, status=401, url=str(page.url or ""), error=err, text_preview=err)
+            return BrowserFetchResult(ok=False, status=404, url=str(page.url or ""), error=err or "proquest_not_found")
+
+        aid_qs = f"?accountid={account_id}" if account_id and account_id.isdigit() else ""
+        viewer_url = f"https://www.proquest.com/docview/{doc_id}/fulltextPDF{aid_qs}"
+
+        # Intercept the signed media.proquest.com PDF stream directly in memory (zero Downloads clutter)
+        try:
+            with page.expect_response(
+                lambda r: "media.proquest.com/media/" in (r.url or "") and r.status == 200,
+                timeout=timeout_ms,
+            ) as resp_info:
+                page.goto(viewer_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            raw = resp_info.value.body()
+            if b"%PDF-" in raw[:1024]:
+                return BrowserFetchResult(
+                    ok=True,
+                    status=200,
+                    url=str(resp_info.value.url or viewer_url),
+                    content_type="application/pdf",
+                    body_bytes=raw,
+                )
+        except Exception:
+            pass
+
+        # Fallback: extract media.proquest.com signed PDF URL from rendered page HTML and fetch via shared cookies
+        try:
+            media_url = page.evaluate(
+                """() => {
+                    const html = document.documentElement ? document.documentElement.innerHTML : '';
+                    const m = html.match(/https:\\/\\/media\\.proquest\\.com\\/media\\/[^"'\\s<>]+/);
+                    return m ? m[0].replace(/&amp;/g, '&') : '';
+                }"""
+            )
+            if media_url:
+                resp = self._context.request.get(
+                    media_url,
+                    headers={"Referer": viewer_url, "Accept": "application/pdf,*/*"},
+                    timeout=timeout_ms,
+                )
+                raw = resp.body()
+                if resp.status == 200 and b"%PDF-" in raw[:1024]:
+                    return BrowserFetchResult(
+                        ok=True,
+                        status=200,
+                        url=media_url,
+                        content_type="application/pdf",
+                        body_bytes=raw,
+                    )
+        except Exception as exc:
+            return BrowserFetchResult(ok=False, status=404, url=viewer_url, error=f"proquest_no_pdf:{exc}")
+
+        return BrowserFetchResult(ok=False, status=404, url=viewer_url, error="proquest_no_pdf")
