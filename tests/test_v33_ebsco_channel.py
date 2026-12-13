@@ -11,8 +11,9 @@ from runner.browser import (
     extract_ebsco_record_id,
     pick_best_ebsco_search_result,
 )
-from runner.browser_channels import run_ebsco_batch, run_informs_probe_or_batch
+from runner.browser_channels import run_ebsco_batch, run_informs_probe_or_batch, run_sage_batch
 from runner.config import BROWSER_TRACK_ORDER, EXIT_OK, PUBLISHER_QUOTAS
+from runner.discover import JOURNAL_PRESETS
 from runner.manifest import classify_publisher, normalize_manifest
 from runner.qa_batch import BatchEmitter
 from runner.scheduler import DualTrackScheduler
@@ -428,3 +429,70 @@ def test_scheduler_end_to_end_informs_to_ebsco_to_oa_waterfall(tmp_path: Path, p
     assert state.get_paper_state(1)["status"] == "downloaded"
     assert state.get_paper_state(2)["channel"] == "openalex_oa"
     assert state.get_paper_state(2)["status"] == "downloaded"
+
+
+def test_sage_single_miss_reroutes_to_ebsco_and_scheduler_recovers_pom(tmp_path: Path, pdf_factory):
+    pdf_pom = pdf_factory(
+        "Dynamic Inventory Routing for Perishable Products\n"
+        "Wei Chen, Li Wang\n"
+        "Production and Operations Management 2022"
+    )
+    papers = [
+        {
+            "index": 1,
+            "title": "Dynamic Inventory Routing for Perishable Products",
+            "authors": "Wei Chen; Li Wang",
+            "doi": "10.1111/j.1937-5956.2022.00001",
+            "folder": "POM",
+            "filename": "pom_1.pdf",
+            "publisher": "sage",
+            "lang": "en",
+        }
+    ]
+    (tmp_path / "POM").mkdir()
+    state = RunState.load_or_init(tmp_path, papers)
+    emitter = BatchEmitter(tmp_path, state, batch_size=10)
+
+    class FakeSageEbscoBrowser(FakeEbscoBrowserClient):
+        def sage_download_article(self, key: str, article_url: str, timeout_ms: int = 25_000) -> BrowserFetchResult:
+            return BrowserFetchResult(ok=False, status=404, url=article_url, error="sage_article_id_not_found")
+
+    browser = FakeSageEbscoBrowser(
+        ebsco_fetch_fn=lambda k, o, p: BrowserFetchResult(
+            ok=True, status=200, url="https://content.ebscohost.com/cds/retrieve?pom", body_bytes=pdf_pom
+        )
+    )
+    trace: list[str] = []
+
+    def browser_runner(ch: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        trace.append(f"browser:{ch}:{len(items)}")
+        if ch == "sage":
+            return run_sage_batch(
+                browser, items, tmp_path, state, emitter, enable_ebsco_fallback=True, enable_oa_fallback=True, pause_seconds=0.0
+            )
+        if ch == "ebsco":
+            return run_ebsco_batch(
+                browser, items, tmp_path, state, emitter, enable_oa_fallback=True, pause_seconds=0.0
+            )
+        return {"downloaded": 0, "stop_kind": "done"}
+
+    sched = DualTrackScheduler(
+        workspace=tmp_path,
+        papers=papers,
+        state=state,
+        emitter=emitter,
+        http_runner=lambda ch, items: {"downloaded": 0, "stop_kind": "done"},
+        browser_runner=browser_runner,
+        sleep_fn=lambda _: None,
+    )
+    code = sched.run()
+    assert code == EXIT_OK
+    assert trace == ["browser:sage:1", "browser:ebsco:1"]
+    assert state.get_paper_state(1)["channel"] == "ebsco"
+    assert state.get_paper_state(1)["status"] == "downloaded"
+    assert (tmp_path / "POM" / "pom_1.pdf").exists()
+
+
+def test_or_ie_preset_includes_msom_and_pom():
+    assert JOURNAL_PRESETS["or-ie"]["1523-4614"] == "MSOM"
+    assert JOURNAL_PRESETS["or-ie"]["1059-1478"] == "POM"

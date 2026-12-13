@@ -260,7 +260,7 @@ def cmd_engine(args: argparse.Namespace) -> None:
     allowed_channels: set[str] | None = None
     if args.publishers:
         allowed_channels = {x.strip().lower() for x in args.publishers.split(",") if x.strip()}
-        if "informs" in allowed_channels and not getattr(args, "skip_ebsco", False):
+        if ("informs" in allowed_channels or "sage" in allowed_channels) and not getattr(args, "skip_ebsco", False):
             allowed_channels.add("ebsco")
 
     # Auto-promote Elsevier / Wiley pending items to official pure-HTTP TDM channels if user configured free API tokens
@@ -390,7 +390,15 @@ def cmd_engine(args: argparse.Namespace) -> None:
         if channel == "ieee":
             return run_ieee_batch(client, items, ieee_map, ws, state, emitter)
         if channel == "sage":
-            return run_sage_batch(client, items, ws, state, emitter)
+            return run_sage_batch(
+                client,
+                items,
+                ws,
+                state,
+                emitter,
+                enable_ebsco_fallback=not getattr(args, "skip_ebsco", False),
+                enable_oa_fallback=not args.skip_oa,
+            )
         if channel == "informs":
             return run_informs_probe_or_batch(
                 client,

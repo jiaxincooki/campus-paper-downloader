@@ -449,20 +449,36 @@ def run_sage_batch(
     workspace: Path,
     state: RunState,
     emitter: BatchEmitter,
+    enable_ebsco_fallback: bool = False,
+    enable_oa_fallback: bool = False,
     pause_seconds: float | None = None,
 ) -> dict[str, Any]:
     quota = PUBLISHER_QUOTAS["sage"]
     pause = pause_seconds if pause_seconds is not None else quota.pause_seconds
     browser.ensure_tab("sage", quota.origin_url, background=True)
     downloaded = 0
+    rerouted_ebsco = 0
+    rerouted_oa = 0
 
     for paper in papers:
         if has_qa_stop_signal(workspace):
-            return {"downloaded": downloaded, "stop_kind": "qa_early_stop"}
+            return {
+                "downloaded": downloaded,
+                "rerouted_ebsco": rerouted_ebsco,
+                "rerouted_oa": rerouted_oa,
+                "stop_kind": "qa_early_stop",
+            }
         doi = paper.get("doi") or ""
         article_url = paper.get("url") or (f"https://sage.cnpereading.com/doi/{doi}" if doi else "")
         if not article_url:
-            state.mark_failed(paper["index"], "sage_missing_url")
+            if enable_ebsco_fallback and state.get_channel_state("ebsco").get("status") != "unsubscribed":
+                state.reroute_paper(paper["index"], "ebsco", reason="sage_missing_url_ebsco_fallback")
+                rerouted_ebsco += 1
+            elif enable_oa_fallback:
+                state.reroute_paper(paper["index"], "openalex_oa", reason="sage_missing_url_oa_fallback")
+                rerouted_oa += 1
+            else:
+                state.mark_failed(paper["index"], "sage_missing_url")
             continue
         if hasattr(browser, "sage_download_article"):
             res = browser.sage_download_article("sage", article_url, timeout_ms=quota.timeout_ms)
@@ -486,12 +502,34 @@ def run_sage_batch(
         elif _is_challenge(res.status, res.text_preview):
             browser.bring_to_front("sage")
             state.set_channel_blocked_human("sage", f"sage_challenge_{res.status}", res.url)
-            return {"downloaded": downloaded, "stop_kind": "blocked_human", "reason": f"sage_challenge_{res.status}"}
+            return {
+                "downloaded": downloaded,
+                "rerouted_ebsco": rerouted_ebsco,
+                "rerouted_oa": rerouted_oa,
+                "stop_kind": "blocked_human",
+                "reason": f"sage_challenge_{res.status}",
+            }
         else:
-            state.mark_failed(paper["index"], res.error or f"sage_http_{res.status}")
+            ebsco_usable = (
+                enable_ebsco_fallback
+                and state.get_channel_state("ebsco").get("status") != "unsubscribed"
+            )
+            if ebsco_usable:
+                state.reroute_paper(paper["index"], "ebsco", reason=f"sage_miss_ebsco_fallback:{res.error or res.status}")
+                rerouted_ebsco += 1
+            elif enable_oa_fallback:
+                state.reroute_paper(paper["index"], "openalex_oa", reason=f"sage_miss_oa_fallback:{res.error or res.status}")
+                rerouted_oa += 1
+            else:
+                state.mark_failed(paper["index"], res.error or f"sage_http_{res.status}")
         if pause > 0:
             time.sleep(pause)
-    return {"downloaded": downloaded, "stop_kind": "done"}
+    return {
+        "downloaded": downloaded,
+        "rerouted_ebsco": rerouted_ebsco,
+        "rerouted_oa": rerouted_oa,
+        "stop_kind": "done",
+    }
 
 
 def run_informs_probe_or_batch(

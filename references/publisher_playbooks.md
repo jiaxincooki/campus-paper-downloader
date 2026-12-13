@@ -478,6 +478,10 @@ Many universities do not hold a direct `pubsonline.informs.org` subscription (`H
    - Search by exact DOI (`"{doi}"`) first, falling back to exact title phrase (`"{clean_title}"`), and match candidates strictly via `pick_best_ebsco_search_result`.
    - Call same-origin `GET https://research.ebsco.com/api/researcher-edge-aggregator/v1/records/{id}/fulltext/pdf?sourceRecordId={id}&opid={opid}&intent=download&lang=en-US` to get the signed `https://content.ebscohost.com/cds/retrieve?content=...` URL, then pull authentic `%PDF-` bytes via Playwright's cookie-sharing `APIRequestContext` (falling back to intercepting `cds/retrieve` on `/c/{opid}/viewer/pdf/{id}`).
    - Pace politely (`1.6s` between papers). Individual 404 misses (e.g., brand-new Articles in Advance not yet indexed by EBSCO) automatically reroute to `openalex_oa`.
+4. **Verified OR/IE/OM Journal Coverage Strategy (Campus EBSCOhost)**:
+   - **Zero-embargo primary fallback (`INFORMS -> EBSCO -> OA`)**: All 10 INFORMS flagship journals (*OR, MS, TS, IJOC, M&SOM, IJOO, MOR, ISR, IJAA/Interfaces, Service Science*) are covered to `present` with **0 embargo** in `Business Source Complete`.
+   - **Single-article backfile fallback (`SAGE -> EBSCO -> OA`)**: *Production and Operations Management* (`POM`) is covered in `EconLit with Full Text` (`2006–present`, 12-month embargo), so older pre-SAGE Wiley-era POM articles that 404 on `sage.cnpereading.com` automatically fall back to `ebsco`.
+   - **Keep native publisher channels as default**: *IISE Transactions*, *Naval Research Logistics*, and *Annals of Operations Research* carry a 12-month embargo on EBSCO (slower than native `tf`/`wiley`/`springer`), while Elsevier (*EJOR*, *COR*), *JOM*, *IJPR*, *JORS*, and *Journal of Scheduling* are abstract-only on EBSCO.
 
 ---
 
